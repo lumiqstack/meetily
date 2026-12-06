@@ -1,6 +1,6 @@
 //! Outlook calendar integration without Microsoft Graph.
 //!
-//! Design: docs/CALENDAR_MEETING_DETECTION_SPEC.md. Sources implement
+//! Sources implement
 //! [`source::CalendarSource`]; the [`manager::CalendarManager`] polls them,
 //! keeps the upcoming-event list, and raises a nudge shortly before each
 //! Teams meeting. The one source is classic Outlook on the same machine,

@@ -3,7 +3,7 @@ name: Windows tests
 # Runs the Rust library tests and the frontend tests on a Windows runner, so
 # changes made on macOS are checked against Windows before a local Windows
 # build. Tests only: the executable is still built on the Windows machine
-# (AGENTS.md), since these runs embed a stub frontend.
+# (scripts/windows/build-vulkan.ps1), since these runs embed a stub frontend.
 
 on:
   push:
