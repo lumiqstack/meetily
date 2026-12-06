@@ -1,6 +1,6 @@
 # Teams Recap Sync Manual QA
 
-Use this checklist on Windows, signed in to Teams in Meetily's recap window (the same WebView2 profile as the recap link import). The rules it checks are in `docs/TEAMS_RECAP_SYNC_SPEC.md`.
+Use this checklist on Windows, signed in to Teams in Meetily's recap window (the same WebView2 profile as the recap link import).
 
 ## Setup
 

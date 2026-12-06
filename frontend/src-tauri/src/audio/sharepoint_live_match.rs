@@ -1,7 +1,5 @@
 //! What the SharePoint scan does with a recording of a meeting Meetily recorded
-//! live: it links the file to that meeting instead of importing it. The rule and
-//! the reasons for it are in docs/TEAMS_RECAP_SYNC_SPEC.md, under "Matching a
-//! recording to a live recording".
+//! live: it links the file to that meeting instead of importing it.
 
 use sqlx::SqlitePool;
 

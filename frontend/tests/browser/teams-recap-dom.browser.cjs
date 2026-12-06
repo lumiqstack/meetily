@@ -1,6 +1,6 @@
 // Browser fixture suite for the Teams recap extractor. Not part of the
 // default `bun test` unit run (no ".test." in the name); run it explicitly with
-// `pnpm run test:browser` — see tests/README.md for its prerequisites.
+// `pnpm run test:browser`. It needs the Playwright module on NODE_PATH and Google Chrome.
 // Missing prerequisites fail loudly: this suite must never silently pass.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -12,7 +12,7 @@ try {
 } catch (error) {
   throw new Error(
     'The Teams recap DOM suite needs the Playwright module, which is not a project dependency. ' +
-    'Point NODE_PATH at an existing Playwright install (see tests/README.md). ' + error.message
+    'Point NODE_PATH at an existing Playwright install, for example NODE_PATH=/path/to/node_modules pnpm run test:browser. Google Chrome must be installed too. ' + error.message
   );
 }
 const script = readFileSync(join(__dirname, '../../src-tauri/src/audio/teams_recap.js'), 'utf8');

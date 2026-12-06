@@ -1301,8 +1301,7 @@ pub struct SharePointScanItem {
     /// team sites).
     pub source: String,
     /// The meeting Meetily recorded live that holds this file, or that the file
-    /// would attach to. See "Matching a recording to a live recording" in
-    /// docs/TEAMS_RECAP_SYNC_SPEC.md.
+    /// would attach to.
     pub live_meeting_id: Option<String>,
 }
 

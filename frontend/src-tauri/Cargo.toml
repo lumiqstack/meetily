@@ -138,8 +138,7 @@ dirs = "5.0.1"
 # Additional dependencies for notification system
 url = "2.5.0"
 # Opens external links in the default browser: upstream's open_external_url,
-# and the Teams join link ("Join and record" in the calendar nudge;
-# docs/CALENDAR_MEETING_DETECTION_SPEC.md).
+# and the Teams join link ("Join and record" in the calendar nudge).
 open = { version = "5.3.3", features = ["shellexecute-on-windows"] }
 
 
