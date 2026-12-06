@@ -247,13 +247,10 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
 
-    // Not built on Windows: mock_app() makes tauri's menu/dialog code reachable, which
-    // imports Common Controls v6 functions. tauri-build embeds the v6 manifest only in
-    // bin targets, so the lib's unit-test exe fails to load (STATUS_ENTRYPOINT_NOT_FOUND).
     #[cfg(not(windows))]
     #[tokio::test]
     async fn start_immediately_after_stop_restarts_detection() {
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         // Detection disabled in settings so the poll loop's ticks are no-ops and
         // the test never depends on Teams or audio state.
         let settings = MeetingDetectionSettings::default();
