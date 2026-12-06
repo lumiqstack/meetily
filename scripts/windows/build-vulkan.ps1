@@ -234,7 +234,7 @@ try {
     # so the existing shortcut keeps its paths even if the build fails later.
     Add-Step 'Launcher config' 'PASS' (Write-LauncherConfig)
 
-    # Toolchain environment (verified Windows setup; see STATUS.md)
+    # Toolchain environment (verified Windows setup; see AGENTS.md, Windows Build Rule)
     & $VsDevShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
     if ($LibClangPath) {
         # bindgen (clang-sys) wants the folder holding libclang.dll; given the

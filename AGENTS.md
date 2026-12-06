@@ -80,9 +80,29 @@ See [build and platform setup](docs/BUILDING.md), [development commands and debu
 
 The sections above come from upstream. The sections below apply to this fork and win where the two disagree.
 
+### Where upstream text does not apply
+
+The upstream sections above and the upstream docs they link to are kept unedited so upstream merges stay clean. In this fork:
+
+- **CONTRIBUTING.md and the PR template**: ignore `devtest`, squashing and the `type(scope):` commit format. Branch from and target `main`, merge with merge commits, and write commit subjects as plain sentences.
+- **Logging in docs/BUILDING.md**: the upstream plugin logger is off. `RUST_LOG` controls logging (`RUST_LOG=debug`, or `RUST_LOG=app_lib::audio=debug` for one module), and release builds write `logs/meetily.log` under the data root.
+- **docs/GPU_ACCELERATION.md**: never edit the `default` feature list in `Cargo.toml`; it carries `custom-protocol`, which raw executables need. Select a backend with `TAURI_GPU_FEATURE` or a `tauri:dev:<backend>` / `tauri:build:<backend>` script.
+- **`AudioBufferPool`** no longer exists here.
+- **`.github/workflows/*.md`** describe upstream's release process. The only workflow this fork relies on is `windows-tests.yml`.
+
+### Verifying a change
+
+Run from `frontend/`:
+
+- Frontend: `npx tsc --noEmit --incremental false` and `bun test`.
+- Rust: from `frontend/src-tauri`, `TAURI_CONFIG='{"bundle":{"externalBin":[]},"build":{"frontendDist":"<dir holding a stub index.html>"}}' cargo test -p meetily --lib`. About 15 minutes cold.
+- Browser fixtures for the Teams recap scripts: see [frontend/tests/README.md](frontend/tests/README.md).
+
+A long transcript list renders every row unless the scroll element of `VirtualizedTranscriptView` has a bounded height (an `h-full` chain up to a sized ancestor). Nothing warns when that chain breaks, so check the rendered row count after changing layout around it.
+
 ### Active Workspace
 
-- Workspace: `D:\codex\meetily-0.4.0`
+- Workspace on the Windows laptop: `D:\codex\meetily-0.4.0`
 - Fork remote: `origin` (`lumiqstack/meetily`)
 - Build and work from `main`. Pull requests target `main`.
   (`codex/reapply-local-features` is retired: a database opened by a `main`
@@ -107,7 +127,7 @@ launch of a new build upgrades the user's database irreversibly.
 
 For local Windows builds, create the raw **application executable** only. Do not intentionally create or rely on MSI or NSIS installer artifacts going forward.
 
-Prefer `scripts\windows\build-vulkan.ps1` (see the section above). The manual CPU commands below are a fallback only.
+Prefer `scripts\windows\build-vulkan.ps1`, as `docs/windows/DATABASE_UPGRADE_CHECK.md` describes. The manual CPU commands below are a fallback only.
 
 Use:
 
