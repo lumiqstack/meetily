@@ -2,7 +2,7 @@
 //
 // The in-memory `JobRegistry` vanishes when the app quits, so a crash
 // mid-import used to silently drop the job and leave a half-built meeting
-// folder behind (NEXT_IMPROVEMENTS.md #7). This module persists one row per
+// folder behind. This module persists one row per
 // in-flight job in the `background_jobs` table: the row is inserted when the
 // job starts and deleted on every clean finish (success, failure, and
 // cancellation are all reported to the user live). Any row still present at

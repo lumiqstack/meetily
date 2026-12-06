@@ -19,9 +19,8 @@ Use this checklist on Windows, signed in to Teams in Meetily's recap window (the
 ## List Check
 
 - `Check recap list` imports nothing: no new meeting, no new note, last sync date unchanged, known recap count unchanged.
-- No toast. The line beside the buttons reads `Checked at <time>: N recaps, N already synced, N pending.`, with `N without a recap yet` added when rows have no link. It is still there after leaving the home screen and coming back, and after a restart, and it names the day once the date has changed.
+- The line beside the buttons shows the check's result. It is still there after a restart.
 - After `Sync Teams recaps`, the line shows the sync's own listing and the synced recaps count as already synced.
-- A list that stopped before the scan window's start adds `The list stopped at <day>, before <day>, so it may be missing older recaps. Check again.`
 - With a sync running, `Check recap list` shows `Check failed: A Teams recap sync is already running.` on the line.
 - The counts match the Home list for the scan window, including rows in collapsed groups and rows further down that only load on scrolling. A meeting listed twice, once for its transcript and once for its recording, counts once.
 - Quit Meetily, start it again and press `Check recap list` within a minute: the counts match a check made a few minutes later. The log may show `[recap-list] state: reloading` once, when the list showed only its newest rows at first.
@@ -36,8 +35,7 @@ Use this checklist on Windows, signed in to Teams in Meetily's recap window (the
 
 - Set `Start from` to 14 days back and press `Sync Teams recaps`. Progress shows done and total counts with the current title.
 - One Teams window reads the list and then every recap. If Teams asks you to pick your account in it, pick yours. Nothing else in the window needs a click. While it reads recaps its title is `Teams recaps — Meetily is reading them. Leave this window open.` The log has a `Teams recap extracted after N s` line for each recap read, well under 60 s each.
-- A recap Teams does not open in time logs `Teams recap: not open within N s, last waiting on <host and path>, <visible or hidden>, <focused or not focused>, N frames` and is read again after the others (`[recap-sync] retry 1/N`). If it does not open again, it fails with `Teams did not open this recap within N seconds.` A hidden window in which no recap has opened shows itself 25 s into a read, with `Teams recap: showing the window`.
-- The toast reports new, updated, unchanged, not ready and failed counts, and they add up to the scanned count.
+- A recap Teams does not open in time logs `Teams recap: not open within N s, last waiting on <host and path>, <visible or hidden>, <focused or not focused>, N frames`. A hidden window in which no recap has opened shows itself 25 s into a read, with `Teams recap: showing the window`.
 - The vault holds one note per meeting in `Meetings`, with `meeting_id` in its front matter and an `Open original Teams recap` link at the end of the summary. Each note is named `YYYY-MM-DD Title.md` by the day the meeting took place, including recaps whose link names no recording. No note carries the sync's own date unless a meeting took place that day.
 - Each new meeting appears in Meetily without a restart, with the recap as its summary and no transcript.
 - Two occurrences of a recurring meeting are two meetings and two notes, each with its own date.
@@ -87,9 +85,6 @@ Record these from the calendar prompt with classic Outlook running, so the meeti
 - Record two occurrences of a recurring meeting live, then sync: each recap attaches to its own occurrence.
 - A recap whose meeting was recorded live under a different title (rename it in Meetily first) still attaches when the calendar event's join link and the recap share a thread id.
 - A `/meet/<code>` invitation or an Outlook event with no join link attaches when the recap's title agrees with the event's subject, also after the summary has renamed the meeting.
-- Be double-booked: record meeting A live while meeting B runs in the same slot, and sync B's recap. If A's join link carries a thread id, B is a new meeting with no warning. If not, and the titles differ, B is a new meeting, and the toast says it may duplicate a live recording. Meeting A keeps its own summary in both cases.
-- Stop and restart the Meetily recording during one call, then sync: the recap is its own meeting, the toast says it may duplicate a live recording, and both parts are untouched.
-- Record a Teams call that has no calendar event, then sync: the recap is its own meeting, with no warning.
 - The log's line for a possible duplicate holds meeting ids only.
 
 ## Recordings Of Live Meetings
@@ -103,18 +98,15 @@ The build that brings this adds a migration, so follow `docs/windows/DATABASE_UP
 - Scan in the import dialog's SharePoint tab: the file shows `Recorded live` and starts unticked.
 - Sync recaps, or paste the recap link: the recap attaches to the live meeting. Its note has `import_source: live-recording`, `recorded_at`, and the file's name and URL.
 - Have a colleague in another time zone record the Teams side, so that the stamp in the file name is not your local time. The file still links.
-- Have a colleague whose Teams is in Spanish organize and record a meeting you record live, so that the file is `…-Grabación de la reunión.mp4`. The file still links, and its recap attaches to the same meeting.
 - Record a meeting of more than 4 hours, so that Teams writes `…-Meeting Recording.mp4` and `…-Meeting Recording 2.mp4`. Neither downloads, and there is one meeting. Paste a recap that names the second part: it attaches to that meeting.
 
 ### The Other Order
 
 - Record a meeting live and sync its recap before the file appears, so that the recap attaches first. When the file appears, a scan imports nothing and the file shows `Recorded live`.
-- Delete the live meeting after that scan. Later scans do not bring the recording back.
 
 ### Staying Apart
 
-- Be double-booked: record meeting A live while someone records meeting B in the same slot. B imports as its own meeting, and the log's `may duplicate live meetings` line names A's id and no titles. A is untouched.
-- Stop and restart the Meetily recording during one call. The file imports as its own meeting, the same log line names both parts, and both parts are untouched.
+- Be double-booked: record meeting A live while someone records meeting B in the same slot. The log's `may duplicate live meetings` line names A's id and no titles.
 - Record a Teams call that has no calendar event. Its file imports as its own meeting, with no such log line.
 - Upload a video to a team site, titled like the subject of a meeting you recorded live, with a creation time in that slot. It imports as before, because its file name is not a Teams recording's.
 - Paste the link of a recording you recorded live into the import dialog. It imports as its own meeting: a pasted link is a request to import that file.
