@@ -591,13 +591,10 @@ mod tests {
         format!("http://{address}")
     }
 
-    // Not built on Windows: mock_app() makes tauri's menu/dialog code reachable, which
-    // imports Common Controls v6 functions. tauri-build embeds the v6 manifest only in
-    // bin targets, so the lib's unit-test exe fails to load (STATUS_ENTRYPOINT_NOT_FOUND).
     #[cfg(not(windows))]
     #[tokio::test]
     async fn pull_fails_when_stream_ends_without_success() {
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         let endpoint = serve_pull_script(vec![
             (Duration::ZERO, r#"{"status":"pulling manifest"}"#),
             (Duration::ZERO, r#"{"status":"pulling","completed":10,"total":100}"#),
@@ -608,11 +605,10 @@ mod tests {
         assert!(result.is_err(), "a pull that ends without a success line must fail: {result:?}");
     }
 
-    // Not built on Windows: mock_app() needs the Common Controls v6 manifest (see above).
     #[cfg(not(windows))]
     #[tokio::test]
     async fn pull_fails_when_stream_reports_error() {
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         let endpoint = serve_pull_script(vec![
             (Duration::ZERO, r#"{"status":"pulling manifest"}"#),
             (Duration::ZERO, r#"{"error":"pull model manifest: file does not exist"}"#),
@@ -623,11 +619,10 @@ mod tests {
         assert!(error.contains("file does not exist"), "unexpected error: {error}");
     }
 
-    // Not built on Windows: mock_app() needs the Common Controls v6 manifest (see above).
     #[cfg(not(windows))]
     #[tokio::test]
     async fn pull_succeeds_when_success_line_has_no_trailing_newline() {
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         let endpoint = serve_pull_body(
             "{\"status\":\"pulling\",\"completed\":100,\"total\":100}\n{\"status\":\"success\"}",
         )
@@ -636,13 +631,10 @@ mod tests {
         assert_eq!(result, Ok(()));
     }
 
-    // Not built on Windows: mock_app() makes tauri's menu/dialog code reachable, which
-    // imports Common Controls v6 functions. tauri-build embeds the v6 manifest only in
-    // bin targets, so the lib's unit-test exe fails to load (STATUS_ENTRYPOINT_NOT_FOUND).
     #[cfg(not(windows))]
     #[tokio::test]
     async fn h5_f4_pull_survives_slow_stream_with_gaps_under_idle_limit() {
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         let endpoint = serve_pull_script(vec![
             (Duration::ZERO, r#"{"status":"pulling manifest"}"#),
             (Duration::from_millis(200), r#"{"status":"pulling","completed":10,"total":100}"#),
@@ -655,13 +647,10 @@ mod tests {
         assert_eq!(result, Ok(()));
     }
 
-    // Not built on Windows: mock_app() makes tauri's menu/dialog code reachable, which
-    // imports Common Controls v6 functions. tauri-build embeds the v6 manifest only in
-    // bin targets, so the lib's unit-test exe fails to load (STATUS_ENTRYPOINT_NOT_FOUND).
     #[cfg(not(windows))]
     #[tokio::test]
     async fn h5_f4_pull_fails_when_stream_stalls_past_idle_limit() {
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         let endpoint = serve_pull_script(vec![
             (Duration::ZERO, r#"{"status":"pulling manifest"}"#),
             (Duration::from_millis(1500), r#"{"status":"success"}"#),
@@ -672,13 +661,10 @@ mod tests {
         assert!(error.contains("stalled"), "unexpected error: {error}");
     }
 
-    // Not built on Windows: mock_app() makes tauri's menu/dialog code reachable, which
-    // imports Common Controls v6 functions. tauri-build embeds the v6 manifest only in
-    // bin targets, so the lib's unit-test exe fails to load (STATUS_ENTRYPOINT_NOT_FOUND).
     #[cfg(not(windows))]
     #[tokio::test]
     async fn h5_f5_new_layer_progress_reset_does_not_panic() {
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         let endpoint = serve_pull_script(vec![
             (Duration::ZERO, r#"{"status":"pulling","completed":100,"total":100}"#),
             (Duration::ZERO, r#"{"status":"pulling","completed":0,"total":50}"#),
@@ -689,13 +675,10 @@ mod tests {
         assert_eq!(result, Ok(()));
     }
 
-    // Not built on Windows: mock_app() makes tauri's menu/dialog code reachable, which
-    // imports Common Controls v6 functions. tauri-build embeds the v6 manifest only in
-    // bin targets, so the lib's unit-test exe fails to load (STATUS_ENTRYPOINT_NOT_FOUND).
     #[cfg(not(windows))]
     #[tokio::test]
     async fn h5_f5_failed_pull_clears_downloading_state_so_it_can_retry() {
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         let closed_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
         let endpoint = format!("http://{closed_port}");
         let model = "h5-f5-retry-model".to_string();
@@ -710,13 +693,10 @@ mod tests {
 
     /// Two pulls of one model started together: only the first may run, the
     /// second must be rejected as already downloading.
-    // Not built on Windows: mock_app() makes tauri's menu/dialog code reachable, which
-    // imports Common Controls v6 functions. tauri-build embeds the v6 manifest only in
-    // bin targets, so the lib's unit-test exe fails to load (STATUS_ENTRYPOINT_NOT_FOUND).
     #[cfg(not(windows))]
     #[tokio::test]
     async fn concurrent_pulls_of_same_model_only_one_is_accepted() {
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {

@@ -1,5 +1,5 @@
 # Meetily executable-only build for Windows (no MSI/NSIS installer bundles).
-# Follows the local build rule in ..\AGENTS.md: builds the Next.js static
+# Builds the Next.js static
 # export, then compiles target\release\meetily.exe directly with cargo.
 #
 # Usage:  .\build_exe_windows.ps1 [-SkipFrontend]
@@ -19,7 +19,7 @@ if ($running) {
     exit 1
 }
 
-# Local toolchain (see AGENTS.md)
+# Local toolchain
 $env:LIBCLANG_PATH = "D:\codex\.tools\libclang.runtime.win-x64.21.1.8\runtimes\win-x64\native\libclang.dll"
 $env:PATH = "D:\codex\.tools\cmake-4.3.3-windows-x86_64\bin;D:\codex\.tools\libclang.runtime.win-x64.21.1.8\runtimes\win-x64\native;$env:PATH"
 $env:TAURI_GPU_FEATURE = "none"

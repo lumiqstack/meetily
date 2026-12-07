@@ -1030,9 +1030,6 @@ mod tests {
     /// A gateway that accepts the upgrade and then rejects `start` must not be
     /// treated as a successful reconnect: the handshake alone proves nothing,
     /// so the retry budget has to run out instead of looping forever.
-    // Not built on Windows: mock_app() makes tauri's menu/dialog code reachable, which
-    // imports Common Controls v6 functions. tauri-build embeds the v6 manifest only in
-    // bin targets, so the lib's unit-test exe fails to load (STATUS_ENTRYPOINT_NOT_FOUND).
     #[cfg(not(windows))]
     #[tokio::test]
     async fn a_gateway_that_rejects_every_session_exhausts_the_retry_budget() {
@@ -1062,7 +1059,7 @@ mod tests {
             }
         });
 
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         let handle = app.handle().clone();
         let config = LiveSessionConfig {
             endpoint: format!("ws://{}", addr),
@@ -1152,7 +1149,7 @@ mod tests {
             }
         });
 
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         let handle = app.handle().clone();
         let finals = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen = finals.clone();

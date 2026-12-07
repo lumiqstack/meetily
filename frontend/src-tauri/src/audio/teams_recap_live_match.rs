@@ -1,9 +1,7 @@
 //! Whether a Teams recap or recording belongs to a meeting Meetily recorded
 //! live. A live recording has no file URL for the identity key to find, so the
-//! recap or file is compared with the calendar event the recording matched. The
-//! rules and the reasons for them are in docs/TEAMS_RECAP_SYNC_SPEC.md, under
-//! "Matching a recap to a live recording" and "Matching a recording to a live
-//! recording". Everything here is pure; the caller reads the windows.
+//! recap or file is compared with the calendar event the recording matched.
+//! Everything here is pure; the caller reads the windows.
 
 use chrono::{DateTime, Duration, Local, NaiveDateTime, TimeZone, Utc};
 use url::Url;

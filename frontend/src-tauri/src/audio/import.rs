@@ -2501,15 +2501,12 @@ mod tests {
     /// the hand-off returns Ok. A pipeline failure must come back as Err so
     /// the item is retried. Drives the real pipeline with a media file that
     /// does not exist, which fails before any folder is created.
-    // Not built on Windows: mock_app() makes tauri's menu/dialog code reachable, which
-    // imports Common Controls v6 functions. tauri-build embeds the v6 manifest only in
-    // bin targets, so the lib's unit-test exe fails to load (STATUS_ENTRYPOINT_NOT_FOUND).
     #[cfg(not(windows))]
     #[tokio::test]
     async fn url_hand_off_reports_a_pipeline_failure() {
         let _serial = global_coordinator_test_lock();
         let work_dir = tempfile::tempdir().unwrap();
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         let result = hand_off_to_pipeline(
             app.handle(),
             "import-hand-off-failure".to_string(),
@@ -2541,9 +2538,6 @@ mod tests {
 
     /// H4-F4: a local import whose decode fails after the audio copy must not
     /// leave the meeting folder (with the full audio copy) behind.
-    // Not built on Windows: mock_app() makes tauri's menu/dialog code reachable, which
-    // imports Common Controls v6 functions. tauri-build embeds the v6 manifest only in
-    // bin targets, so the lib's unit-test exe fails to load (STATUS_ENTRYPOINT_NOT_FOUND).
     #[cfg(not(windows))]
     #[tokio::test]
     async fn failed_local_import_leaves_no_meeting_folder() {
@@ -2563,7 +2557,7 @@ mod tests {
 
         let unique = uuid::Uuid::new_v4().simple().to_string();
         let title = format!("Cleanup {unique}");
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         let result = run_import(
             app.handle().clone(),
             "import-failed-local-cleanup".to_string(),
@@ -3026,12 +3020,11 @@ mod tests {
 
     // A cancel that lands after the URL download finished but before the
     // pipeline hand-off must abort the import, not be wiped by `acquire`.
-    // Not built on Windows: see the mock_app() note in ollama.rs tests.
     #[cfg(not(windows))]
     #[tokio::test]
     async fn cancel_between_url_download_and_hand_off_aborts_the_import() {
         let _serial = global_coordinator_test_lock();
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         let import_id = "import-cancel-before-hand-off".to_string();
 
         URL_DOWNLOADS.insert(import_id.clone(), tokio_util::sync::CancellationToken::new());

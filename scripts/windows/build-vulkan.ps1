@@ -4,8 +4,8 @@
   GPU acceleration for local Whisper transcription.
 
 .DESCRIPTION
-  Executable-only build (never MSI/NSIS, never `tauri build`), following
-  AGENTS.md. Steps, each checked by native exit code:
+  Executable-only build (never MSI/NSIS, never `tauri build`).
+  Steps, each checked by native exit code:
 
     1. Preflight: Meetily must not be running; required tools must exist.
     2. Source: fetch origin and fast-forward the checked-out branch. Local
@@ -234,7 +234,7 @@ try {
     # so the existing shortcut keeps its paths even if the build fails later.
     Add-Step 'Launcher config' 'PASS' (Write-LauncherConfig)
 
-    # Toolchain environment (verified Windows setup; see STATUS.md)
+    # Toolchain environment (verified Windows setup; the paths this laptop uses)
     & $VsDevShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
     if ($LibClangPath) {
         # bindgen (clang-sys) wants the folder holding libclang.dll; given the

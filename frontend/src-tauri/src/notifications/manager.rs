@@ -354,9 +354,6 @@ pub struct NotificationStats {
 mod tests {
     use super::*;
 
-    // Not built on Windows: mock_app() makes tauri's menu/dialog code reachable, which
-    // imports Common Controls v6 functions. tauri-build embeds the v6 manifest only in
-    // bin targets, so the lib's unit-test exe fails to load (STATUS_ENTRYPOINT_NOT_FOUND).
     #[cfg(not(windows))]
     #[tokio::test]
     async fn initialize_records_granted_permission_in_memory() {
@@ -370,7 +367,7 @@ mod tests {
         );
         let _ = std::fs::remove_file(&settings_path);
 
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         let manager = NotificationManager::new(app.handle().clone()).await.unwrap();
         manager.initialize().await.unwrap();
 

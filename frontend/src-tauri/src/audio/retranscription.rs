@@ -1486,9 +1486,6 @@ mod tests {
     /// A pass that produced no text (wrong-language model, every chunk filtered,
     /// a remote endpoint returning `{"text":""}`) must not replace the existing
     /// transcript with nothing.
-    // Not built on Windows: mock_app() makes tauri's menu/dialog code reachable, which
-    // imports Common Controls v6 functions. tauri-build embeds the v6 manifest only in
-    // bin targets, so the lib's unit-test exe fails to load (STATUS_ENTRYPOINT_NOT_FOUND).
     #[cfg(not(windows))]
     #[tokio::test]
     async fn empty_retranscription_keeps_existing_transcript() {
@@ -1516,7 +1513,7 @@ mod tests {
         .await
         .unwrap();
 
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         app.manage(AppState { db_manager: db });
 
         let result = persist_retranscription(

@@ -324,7 +324,8 @@ pub const DEFAULT_MAX_TOKENS: i32 = 4096;
 /// Idle timeout for sidecar (seconds) - can be overridden via LLAMA_IDLE_TIMEOUT env var
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300; // 5 minutes
 
-/// Generation timeout (how long to wait for a response)
+/// Generation timeout: how long to wait for one sidecar response. It is a
+/// per-request limit, not a budget for a whole summary job.
 pub const GENERATION_TIMEOUT_SECS: u64 = 1800; // 30 minutes
 
 #[cfg(test)]
