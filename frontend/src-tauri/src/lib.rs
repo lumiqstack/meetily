@@ -56,6 +56,7 @@ pub mod groq;
 pub mod openrouter;
 pub mod parakeet_engine;
 pub mod pipeline;
+pub mod recordings;
 pub mod state;
 pub mod storage;
 pub mod summary;
@@ -71,6 +72,50 @@ use notifications::commands::NotificationManagerState;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::RwLock;
+
+/// The only path to Tauri's mock app in tests. It does not exist on Windows,
+/// so a test that uses it without `#[cfg(not(windows))]` fails to compile
+/// there instead of producing a test executable that cannot load: the mock
+/// app makes Tauri's menu and dialog code reachable, which imports Common
+/// Controls v6 functions, and tauri-build embeds the v6 manifest only in bin
+/// targets (STATUS_ENTRYPOINT_NOT_FOUND at startup).
+#[cfg(all(test, not(windows)))]
+pub(crate) mod tauri_test {
+    pub(crate) use tauri::test::*;
+}
+
+#[cfg(test)]
+mod tauri_test_guard {
+    /// Every use of `tauri::test` must go through `crate::tauri_test`, which
+    /// carries the Windows gate.
+    #[test]
+    fn tauri_test_is_reached_only_through_the_gated_module() {
+        fn visit(dir: &std::path::Path, offenders: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(&path, offenders);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let needle = concat!("tauri::", "test::");
+                    let uses = std::fs::read_to_string(&path)
+                        .unwrap()
+                        .lines()
+                        .filter(|line| line.contains(needle) && !line.contains("pub(crate) use"))
+                        .count();
+                    if uses > 0 {
+                        offenders.push(format!("{} ({uses})", path.display()));
+                    }
+                }
+            }
+        }
+        let mut offenders = Vec::new();
+        visit(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut offenders);
+        assert!(
+            offenders.is_empty(),
+            "use crate::tauri_test instead of tauri::test in: {offenders:?}"
+        );
+    }
+}
 
 /// Off: this fork logs through env_logger (see the note in `run()`).
 const UPSTREAM_PLUGIN_LOGGER: bool = false;
@@ -908,6 +953,9 @@ pub fn run() {
             audio::incremental_saver::recover_audio_from_checkpoints,
             audio::incremental_saver::cleanup_checkpoints,
             audio::incremental_saver::has_audio_checkpoints,
+            recordings::recordings_survey,
+            recordings::recordings_audio_status,
+            recordings::recordings_purge,
             console_utils::show_console,
             console_utils::hide_console,
             console_utils::toggle_console,

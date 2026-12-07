@@ -1619,6 +1619,22 @@ pub async fn get_recording_state() -> serde_json::Value {
     }
 }
 
+/// True from the start transition until the stop tail finishes.
+pub(crate) fn recording_in_progress() -> bool {
+    IS_RECORDING.load(Ordering::SeqCst)
+        || IS_RECORDING_STARTING.load(Ordering::SeqCst)
+        || IS_RECORDING_STOPPING.load(Ordering::SeqCst)
+}
+
+/// The folder the live recording writes into, while its manager still holds it.
+pub(crate) fn current_meeting_folder() -> Option<std::path::PathBuf> {
+    RECORDING_MANAGER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get_meeting_folder().map(|p| p.to_path_buf()))
+}
+
 /// Get the meeting folder path for the current recording
 /// Returns the path if a meeting name was set and folder structure initialized
 #[tauri::command]
@@ -2575,13 +2591,10 @@ mod transcript_listener_tests {
     /// stop_recording takes the manager out of RECORDING_MANAGER before the
     /// transcription drain, so segments emitted during the drain must still be
     /// stored in that manager.
-    // Not built on Windows: mock_app() makes tauri's menu/dialog code reachable, which
-    // imports Common Controls v6 functions. tauri-build embeds the v6 manifest only in
-    // bin targets, so the lib's unit-test exe fails to load (STATUS_ENTRYPOINT_NOT_FOUND).
     #[cfg(not(windows))]
     #[test]
     fn segment_emitted_after_manager_is_taken_is_stored_in_it() {
-        let app = tauri::test::mock_app();
+        let app = crate::tauri_test::mock_app();
         let handle = app.handle().clone();
 
         let manager = RecordingManager::new();

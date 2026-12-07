@@ -363,8 +363,7 @@ async fn thread_contradicts(pool: &sqlx::SqlitePool, meeting_id: &str, facts: &R
         .is_some_and(|theirs| theirs != ours))
 }
 
-/// Identity first, because it is exact; then the live recording rule (see
-/// docs/TEAMS_RECAP_SYNC_SPEC.md, "Matching a recap to a live recording").
+/// Identity first, because it is exact; then the live recording rule.
 async fn find_recap_target(
     pool: &sqlx::SqlitePool,
     source_url: &str,

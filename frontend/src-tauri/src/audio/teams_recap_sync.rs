@@ -9,8 +9,7 @@
 //! reads the Recap app's ("Meeting Recaps") Home list through
 //! `teams_recap_list`, which is where Teams may ask the user to pick their
 //! account, and then every listed recap. So Teams starts and signs in once per
-//! sync. Rows listed without a recap link count as not ready. See
-//! docs/TEAMS_RECAP_SYNC_SPEC.md.
+//! sync. Rows listed without a recap link count as not ready.
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration, NaiveDate, Utc};

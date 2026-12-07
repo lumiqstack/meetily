@@ -407,7 +407,7 @@ export function PreferenceSettings() {
         </div>
       </div>
 
-      {/* Outlook Calendar Section: Windows only, see docs/CALENDAR_MEETING_DETECTION_SPEC.md */}
+      {/* Outlook Calendar Section: Windows only */}
       {platform === 'windows' && <OutlookCalendarSettings />}
 
       {/* Data Storage Locations Section */}

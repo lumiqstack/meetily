@@ -1301,8 +1301,7 @@ pub struct SharePointScanItem {
     /// team sites).
     pub source: String,
     /// The meeting Meetily recorded live that holds this file, or that the file
-    /// would attach to. See "Matching a recording to a live recording" in
-    /// docs/TEAMS_RECAP_SYNC_SPEC.md.
+    /// would attach to.
     pub live_meeting_id: Option<String>,
 }
 
@@ -2308,16 +2307,15 @@ Content-Length: 1000
     }
 
     // Linux only: the store resolves under the app data dir, which only
-    // XDG_DATA_HOME can point at a temp dir. mock_app() is also not buildable
-    // on Windows (see database/manager.rs).
+    // XDG_DATA_HOME can point at a temp dir.
     #[cfg(target_os = "linux")]
     #[test]
     fn concurrent_sync_state_writers_keep_every_update() {
         let data_home = tempfile::tempdir().unwrap();
         std::env::set_var("XDG_DATA_HOME", data_home.path());
-        let app = tauri::test::mock_builder()
+        let app = crate::tauri_test::mock_builder()
             .plugin(tauri_plugin_store::Builder::default().build())
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .build(crate::tauri_test::mock_context(crate::tauri_test::noop_assets()))
             .unwrap();
         assert!(
             app.path().app_data_dir().unwrap().starts_with(data_home.path()),
