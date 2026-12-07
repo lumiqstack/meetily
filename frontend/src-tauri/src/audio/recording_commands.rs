@@ -615,7 +615,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     })).map_err(|e| e.to_string())?;
 
     // Load recording preferences to get auto_save AND device preferences
-    let (auto_save, preferred_mic_name, preferred_system_name, save_folder) =
+    let (auto_save, preferred_mic_name, preferred_system_name, save_folder, guard_prefs) =
         match super::recording_preferences::load_recording_preferences(&app).await {
             Ok(prefs) => {
                 info!("📋 Loaded recording preferences: auto_save={}", prefs.auto_save);
@@ -624,14 +624,14 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
                     prefs.preferred_system_device.clone(),
                     cfg!(target_os = "linux"),
                 )?;
-                (prefs.auto_save, mic, system, Some(prefs.save_folder))
+                (prefs.auto_save, mic, system, Some(prefs.save_folder), prefs.session_guard)
             }
             Err(e) => {
                 warn!(
                     "Failed to load recording preferences, using defaults: {}",
                     e
                 );
-                (true, None, None, None)
+                (true, None, None, None, Default::default())
             }
         };
 
@@ -722,8 +722,9 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
 
     // Spawn background device event processor (mic-disconnect fallback).
     if let Some(receiver) = device_event_receiver {
-        spawn_device_event_processor(app.clone(), receiver, session, (preferred_mic_name.is_none(), preferred_system_name.is_none()));
+        spawn_device_event_processor(app.clone(), receiver, session.clone(), (preferred_mic_name.is_none(), preferred_system_name.is_none()));
     }
+    super::recording_guard::spawn_recording_guard(app.clone(), session, guard_prefs.policy());
 
     // Flip recording live + reset per-session flags (speech-detected latch,
     // mic-recovery budget). Shared with the other start path — see helper.
@@ -878,6 +879,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         None => (mic_device_name, system_device_name),
     };
     let auto_save = prefs.as_ref().map_or(true, |prefs| prefs.auto_save);
+    let guard_policy = prefs.as_ref().map(|prefs| prefs.session_guard.clone()).unwrap_or_default().policy();
     let save_folder = prefs.map(|prefs| prefs.save_folder);
 
     #[cfg(target_os = "linux")]
@@ -967,8 +969,9 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
 
     // Spawn background device event processor (mic-disconnect fallback).
     if let Some(receiver) = device_event_receiver {
-        spawn_device_event_processor(app.clone(), receiver, session, (mic_device_name.is_none(), system_device_name.is_none()));
+        spawn_device_event_processor(app.clone(), receiver, session.clone(), (mic_device_name.is_none(), system_device_name.is_none()));
     }
+    super::recording_guard::spawn_recording_guard(app.clone(), session, guard_policy);
 
     // Flip recording live + reset per-session flags (speech-detected latch,
     // mic-recovery budget). Shared with the other start path — see helper.
@@ -1033,7 +1036,7 @@ pub async fn stop_recording<R: Runtime>(
     stop_recording_for_session(app, args, None).await
 }
 
-async fn stop_recording_for_session<R: Runtime>(
+pub(super) async fn stop_recording_for_session<R: Runtime>(
     app: AppHandle<R>,
     _args: RecordingArgs,
     expected_session: Option<&Arc<super::RecordingState>>,
@@ -1624,6 +1627,15 @@ pub(crate) fn recording_in_progress() -> bool {
     IS_RECORDING.load(Ordering::SeqCst)
         || IS_RECORDING_STARTING.load(Ordering::SeqCst)
         || IS_RECORDING_STOPPING.load(Ordering::SeqCst)
+}
+
+/// The session of the live recording, while its manager is published.
+pub(crate) fn current_session() -> Option<Arc<super::RecordingState>> {
+    RECORDING_MANAGER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|m| m.get_state().clone())
 }
 
 /// The folder the live recording writes into, while its manager still holds it.

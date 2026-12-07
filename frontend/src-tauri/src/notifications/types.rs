@@ -25,6 +25,8 @@ pub enum NotificationType {
     /// The automatic pipeline needs the user: currently only an expired
     /// SharePoint session, which stops imports until they sign in.
     PipelineAuthRequired,
+    /// A recording is about to stop, or has stopped, by itself.
+    RecordingGuard,
     Test, // For testing notifications
 }
 
@@ -39,6 +41,7 @@ impl NotificationType {
             Self::MeetingReminder(_) => "meeting_reminder",
             Self::SystemError(_) => "system_error",
             Self::PipelineAuthRequired => "pipeline_auth_required",
+            Self::RecordingGuard => "recording_guard",
             Self::Test => "test",
         }
     }

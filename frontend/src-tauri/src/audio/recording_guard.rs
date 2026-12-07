@@ -1,11 +1,20 @@
 //! Stops a forgotten recording: after a stretch with no sound, or at a
 //! maximum length, always with a warning about a minute before.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
+use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tokio::sync::oneshot;
 
 use super::audio_activity::{AudioActivitySnapshot, AudioPosition};
+use super::recording_commands::{current_session, stop_recording_for_session, RecordingArgs, StopOutcome};
+use super::recording_state::RecordingState;
+use crate::notifications::commands::NotificationManagerState;
+use crate::notifications::types::{Notification, NotificationPriority, NotificationTimeout, NotificationType};
 
 /// How long before a stop the warning goes out, and the least time between
 /// a warning and its stop.
@@ -169,6 +178,188 @@ impl Guard {
             (s, m) => s.or(m),
         }
     }
+}
+
+impl GuardObservation {
+    /// None once the session has stopped or was cleaned up.
+    pub fn read(session: &RecordingState) -> Option<Self> {
+        let wall = session.get_recording_duration()?;
+        Some(Self {
+            wall: Duration::from_secs_f64(wall),
+            activity: session.activity().snapshot(),
+            paused: session.is_paused(),
+        })
+    }
+}
+
+/// Requests to the guard task, which alone mutates its `Guard`.
+#[derive(Debug)]
+pub enum GuardRequest {
+    /// Replies whether the warning was still outstanding.
+    Keep(WarningId, oneshot::Sender<bool>),
+}
+
+/// Rust to UI, on `RECORDING_GUARD_EVENT`. Mirrors `RecordingGuardEvent` in
+/// frontend/src/lib/recording-guard.ts; change both together.
+pub const RECORDING_GUARD_EVENT: &str = "recording-guard";
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GuardEvent {
+    Warning { warning_id: WarningId, reason: StopReason, stops_in_seconds: u64 },
+    Cleared { warning_id: WarningId, cause: ClearCause },
+    /// Sent only after the stop actually happened.
+    Stopped { reason: StopReason },
+}
+
+const GUARD_TICK: Duration = Duration::from_secs(1);
+static GUARD_SERIAL: AtomicU32 = AtomicU32::new(0);
+
+/// Start the guard for `session`. Does nothing when both limits are off or
+/// the session already has a guard.
+pub(crate) fn spawn_recording_guard<R: Runtime>(
+    app: AppHandle<R>,
+    session: Arc<RecordingState>,
+    policy: GuardPolicy,
+) {
+    if policy.is_off() {
+        info!("Recording guard off for this recording");
+        return;
+    }
+    let Some(mut inbox) = session.install_guard_inbox() else {
+        warn!("Recording guard already running for this session");
+        return;
+    };
+    let serial = GUARD_SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+    info!("Recording guard started: {:?}", policy);
+    tokio::spawn(async move {
+        let mut guard = Guard::new(policy, serial);
+        let mut tick = tokio::time::interval(GUARD_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                // A keep already queued must win over the tick that would stop.
+                biased;
+                Some(GuardRequest::Keep(id, reply)) = inbox.recv() => {
+                    let action = GuardObservation::read(&session).and_then(|obs| guard.keep(id, obs));
+                    let accepted = action.is_some();
+                    if let Some(action) = action {
+                        emit_action(&app, &action);
+                    }
+                    let _ = reply.send(accepted);
+                    continue;
+                }
+                _ = tick.tick() => {}
+            }
+            if !session.is_recording() {
+                break;
+            }
+            let Some(obs) = GuardObservation::read(&session) else {
+                break;
+            };
+            match guard.step(obs) {
+                Some(GuardAction::Stop(reason)) => {
+                    stop_for(&app, &session, reason).await;
+                    break;
+                }
+                Some(action) => {
+                    emit_action(&app, &action);
+                    if let GuardAction::Warn { reason, .. } = action {
+                        notify(&app, warning_body(reason)).await;
+                    }
+                }
+                None => {}
+            }
+        }
+        info!("Recording guard stopped");
+    });
+}
+
+fn emit_action<R: Runtime>(app: &AppHandle<R>, action: &GuardAction) {
+    let event = match *action {
+        GuardAction::Warn { id, reason, stops_in } => {
+            info!("Recording guard warning: {:?}, stopping in {:?}", reason, stops_in);
+            GuardEvent::Warning { warning_id: id, reason, stops_in_seconds: stops_in.as_secs() }
+        }
+        GuardAction::Clear { id, cause } => {
+            info!("Recording guard warning cleared: {:?}", cause);
+            GuardEvent::Cleared { warning_id: id, cause }
+        }
+        GuardAction::Stop(reason) => GuardEvent::Stopped { reason },
+    };
+    if let Err(e) = app.emit(RECORDING_GUARD_EVENT, event) {
+        warn!("Failed to emit recording guard event: {}", e);
+    }
+}
+
+async fn stop_for<R: Runtime>(app: &AppHandle<R>, session: &Arc<RecordingState>, reason: StopReason) {
+    info!("Recording guard stopping the recording: {:?}", reason);
+    let args = RecordingArgs { save_path: String::new() };
+    match stop_recording_for_session(app.clone(), args, Some(session)).await {
+        Ok(StopOutcome::Stopped) => {
+            emit_action(app, &GuardAction::Stop(reason));
+            if let Err(e) = app.emit("recording-stop-complete", true) {
+                error!("Failed to emit recording-stop-complete after automatic stop: {}", e);
+            }
+            crate::tray::update_tray_menu(app);
+            notify(app, stopped_body(reason)).await;
+        }
+        // The user stopped first, or a newer recording owns the manager.
+        Ok(outcome) => info!("Recording guard stop not needed: {:?}", outcome),
+        Err(e) => {
+            error!("Automatic recording stop failed: {}", e);
+            let _ = app.emit(
+                "linux-audio-notice",
+                serde_json::json!({"error": true, "message": format!("Could not finish saving the recording: {}", e)}),
+            );
+        }
+    }
+}
+
+fn warning_body(reason: StopReason) -> String {
+    let why = match reason {
+        StopReason::Silence => "No audio has been heard for a while.",
+        StopReason::MaxDuration => "This recording is reaching its maximum length.",
+    };
+    format!("{why} Meetily will stop and save it in about a minute. Open Meetily to keep recording.")
+}
+
+fn stopped_body(reason: StopReason) -> String {
+    match reason {
+        StopReason::Silence => "Recording stopped and saved automatically: no audio was detected.",
+        StopReason::MaxDuration => "Recording stopped and saved automatically: it reached the maximum length.",
+    }
+    .to_string()
+}
+
+async fn notify<R: Runtime>(app: &AppHandle<R>, body: String) {
+    let Some(state) = app.try_state::<NotificationManagerState<R>>() else {
+        return;
+    };
+    let manager = state.read().await;
+    let Some(manager) = manager.as_ref() else {
+        return;
+    };
+    let notification = Notification::new("Meetily", body, NotificationType::RecordingGuard)
+        .with_priority(NotificationPriority::High)
+        .with_timeout(NotificationTimeout::Seconds(60));
+    if let Err(e) = manager.show_notification(notification).await {
+        warn!("Recording guard notification failed: {}", e);
+    }
+}
+
+/// "Keep recording" from the warning toast. Returns whether the guard
+/// accepted it; false when the warning is gone or the recording has stopped.
+#[tauri::command]
+pub async fn keep_recording(warning_id: WarningId) -> Result<bool, String> {
+    let Some(inbox) = current_session().and_then(|session| session.guard_inbox().cloned()) else {
+        return Ok(false);
+    };
+    let (reply, accepted) = oneshot::channel();
+    if inbox.send(GuardRequest::Keep(warning_id, reply)).is_err() {
+        return Ok(false);
+    }
+    Ok(accepted.await.unwrap_or(false))
 }
 
 #[cfg(test)]
@@ -417,5 +608,30 @@ mod tests {
         let actions = sim.run(10 * MIN, false);
         assert_eq!(kinds(&actions), vec!["warn", "stop"]);
         assert_eq!(actions[1], GuardAction::Stop(StopReason::Silence));
+    }
+
+    /// The UI parses these exact shapes; a renamed field or tag would leave
+    /// the warning toast without its Keep button or never dismiss it.
+    #[test]
+    fn guard_event_wire_shape() {
+        let warning = GuardEvent::Warning {
+            warning_id: WarningId((7 << 32) | 1),
+            reason: StopReason::MaxDuration,
+            stops_in_seconds: 60,
+        };
+        assert_eq!(
+            serde_json::to_value(&warning).unwrap(),
+            serde_json::json!({"kind": "warning", "warning_id": 30064771073u64, "reason": "max_duration", "stops_in_seconds": 60})
+        );
+        assert_eq!(
+            serde_json::to_value(GuardEvent::Cleared { warning_id: WarningId(3), cause: ClearCause::Kept }).unwrap(),
+            serde_json::json!({"kind": "cleared", "warning_id": 3, "cause": "kept"})
+        );
+        assert_eq!(
+            serde_json::to_value(GuardEvent::Stopped { reason: StopReason::Silence }).unwrap(),
+            serde_json::json!({"kind": "stopped", "reason": "silence"})
+        );
+        let id: WarningId = serde_json::from_value(serde_json::json!(30064771073u64)).unwrap();
+        assert_eq!(id, WarningId((7 << 32) | 1));
     }
 }
