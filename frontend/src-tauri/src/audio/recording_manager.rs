@@ -465,7 +465,7 @@ impl RecordingManager {
 
         // Save the recording with actual duration. Failures are returned so
         // the stop command can tell the user; it still completes shutdown.
-        match self.recording_saver.stop_and_save(app, recording_duration).await {
+        match self.recording_saver.stop_and_save(app, recording_duration, self.state.activity().snapshot()).await {
             Ok(Some(file_path)) => {
                 info!("Recording saved successfully to: {}", file_path);
             }
@@ -508,7 +508,7 @@ impl RecordingManager {
         }
 
         // Save the recording with actual duration
-        let saved = match self.recording_saver.stop_and_save(app, recording_duration).await {
+        let saved = match self.recording_saver.stop_and_save(app, recording_duration, self.state.activity().snapshot()).await {
             Ok(Some(file_path)) => {
                 info!("Recording saved successfully to: {}", file_path);
                 Ok(())
@@ -642,6 +642,11 @@ impl RecordingManager {
     /// `save_folder` recording preference).
     pub fn set_save_folder(&mut self, folder: Option<std::path::PathBuf>) {
         self.recording_saver.set_save_folder(folder);
+    }
+
+    /// Cut the silent tail of audio.mp4 when this recording is saved.
+    pub fn set_trim_silent_tail(&mut self, on: bool) {
+        self.recording_saver.set_trim_silent_tail(on);
     }
 
     /// Add a structured transcript segment to be saved later

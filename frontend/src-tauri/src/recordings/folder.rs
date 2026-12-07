@@ -120,6 +120,7 @@ const APP_FILES: &[&str] = &[
     "transcript.vtt",
     ".metadata.json.tmp",
     ".transcripts.json.tmp",
+    crate::audio::tail_trim::TRIM_TEMP_NAME,
     ".DS_Store",
     "Thumbs.db",
 ];
@@ -267,6 +268,19 @@ mod tests {
         );
         assert_eq!(std::fs::read(folder.join("slides.pdf")).unwrap(), b"keep me");
         assert!(!folder.join("audio.mp4").exists());
+    }
+
+    /// A temp left by a crash mid-trim is ours: it must not keep the folder.
+    #[test]
+    fn folder_removal_deletes_trim_temp() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Meeting");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("audio.mp4"), b"0123456789").unwrap();
+        std::fs::write(folder.join(crate::audio::tail_trim::TRIM_TEMP_NAME), b"01234").unwrap();
+
+        assert_eq!(remove_meeting_folder(&folder), FolderRemoval::Removed { freed_bytes: 15 });
+        assert!(!folder.exists());
     }
 
     #[cfg(unix)]

@@ -615,7 +615,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     })).map_err(|e| e.to_string())?;
 
     // Load recording preferences to get auto_save AND device preferences
-    let (auto_save, preferred_mic_name, preferred_system_name, save_folder, guard_prefs) =
+    let (auto_save, preferred_mic_name, preferred_system_name, save_folder, guard_prefs, trim_silent_tail) =
         match super::recording_preferences::load_recording_preferences(&app).await {
             Ok(prefs) => {
                 info!("📋 Loaded recording preferences: auto_save={}", prefs.auto_save);
@@ -624,14 +624,14 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
                     prefs.preferred_system_device.clone(),
                     cfg!(target_os = "linux"),
                 )?;
-                (prefs.auto_save, mic, system, Some(prefs.save_folder), prefs.session_guard)
+                (prefs.auto_save, mic, system, Some(prefs.save_folder), prefs.session_guard, prefs.trim_silent_tail)
             }
             Err(e) => {
                 warn!(
                     "Failed to load recording preferences, using defaults: {}",
                     e
                 );
-                (true, None, None, None, Default::default())
+                (true, None, None, None, Default::default(), true)
             }
         };
 
@@ -655,6 +655,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // Create new recording manager only after startup validation succeeds
     let mut manager = RecordingManager::new();
     manager.set_save_folder(save_folder);
+    manager.set_trim_silent_tail(trim_silent_tail);
 
     // Always ensure a meeting name is set so incremental saver initializes
     let effective_meeting_name = meeting_name.clone().unwrap_or_else(|| {
@@ -880,6 +881,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     };
     let auto_save = prefs.as_ref().map_or(true, |prefs| prefs.auto_save);
     let guard_policy = prefs.as_ref().map(|prefs| prefs.session_guard.clone()).unwrap_or_default().policy();
+    let trim_silent_tail = prefs.as_ref().map_or(true, |prefs| prefs.trim_silent_tail);
     let save_folder = prefs.map(|prefs| prefs.save_folder);
 
     #[cfg(target_os = "linux")]
@@ -903,6 +905,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     let mut manager = RecordingManager::new();
 
     manager.set_save_folder(save_folder);
+    manager.set_trim_silent_tail(trim_silent_tail);
 
     // Always ensure a meeting name is set so incremental saver initializes
     let effective_meeting_name = meeting_name.clone().unwrap_or_else(|| {

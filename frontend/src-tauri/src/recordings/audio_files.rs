@@ -296,6 +296,16 @@ pub(crate) mod tests {
         );
     }
 
+    /// Even if audio.mp4 went missing, a temp left by a trim must never be
+    /// taken for the meeting's audio and decoded.
+    #[test]
+    fn trim_temp_is_never_primary_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join(crate::audio::tail_trim::TRIM_TEMP_NAME), b"partial mp4");
+        assert!(primary_audio(dir.path()).is_err());
+        assert!(!has_recoverable_audio(dir.path()));
+    }
+
     #[test]
     fn primary_accepts_a_zero_byte_file_as_before() {
         let dir = tempfile::tempdir().unwrap();
