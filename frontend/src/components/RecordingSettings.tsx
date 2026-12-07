@@ -8,6 +8,15 @@ import { cachedDeviceLabel } from '@/lib/audioDevices';
 import { toast } from 'sonner';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useConfig } from '@/contexts/ConfigContext';
+import { hoursToMinutes, minutesToHours } from '@/lib/recording-guard';
+
+/** Mirrors `SessionGuardPrefs` in audio/recording_preferences.rs. */
+export interface SessionGuardPrefs {
+  stop_on_silence: boolean;
+  silence_minutes: number;
+  stop_at_max_duration: boolean;
+  max_duration_minutes: number;
+}
 
 export interface RecordingPreferences {
   device_selection_version: [number, number];
@@ -16,6 +25,8 @@ export interface RecordingPreferences {
   file_format: string;
   preferred_mic_device: string | null;
   preferred_system_device: string | null;
+  session_guard: SessionGuardPrefs;
+  trim_silent_tail: boolean;
 }
 
 interface RecordingSettingsProps {
@@ -29,7 +40,14 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     file_format: 'mp4',
     device_selection_version: [1, 1],
     preferred_mic_device: null,
-    preferred_system_device: null
+    preferred_system_device: null,
+    session_guard: {
+      stop_on_silence: true,
+      silence_minutes: 10,
+      stop_at_max_duration: true,
+      max_duration_minutes: 240,
+    },
+    trim_silent_tail: true,
   });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -157,6 +175,21 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     });
   };
 
+  const handleGuardChange = async (change: Partial<SessionGuardPrefs>) => {
+    const newPreferences = {
+      ...preferences,
+      session_guard: { ...preferences.session_guard, ...change },
+    };
+    setPreferences(newPreferences);
+    await savePreferences(newPreferences, 'Automatic stop saved');
+  };
+
+  const handleTrimToggle = async (enabled: boolean) => {
+    const newPreferences = { ...preferences, trim_silent_tail: enabled };
+    setPreferences(newPreferences);
+    await savePreferences(newPreferences, 'Preference saved');
+  };
+
   const handleOpenFolder = async () => {
     try {
       await invoke('open_recordings_folder');
@@ -182,7 +215,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     }
   };
 
-  const savePreferences = async (prefs: RecordingPreferences) => {
+  const savePreferences = async (prefs: RecordingPreferences, message?: string) => {
     setSaving(true);
     try {
       await invoke('set_recording_preferences', { preferences: prefs });
@@ -190,6 +223,11 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       setPreferences(saved);
       setSelectedDevices({ micDevice: saved.preferred_mic_device, systemDevice: saved.preferred_system_device });
       onSave?.(saved);
+
+      if (message) {
+        toast.success(message);
+        return;
+      }
 
       // Show success toast with device details
       const micDevice = prefs.preferred_mic_device ? cachedDeviceLabel(prefs.preferred_mic_device) : 'Default';
@@ -322,6 +360,90 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         <Switch
           checked={showRecordingNotification}
           onCheckedChange={handleNotificationToggle}
+        />
+      </div>
+
+      {/* Automatic stop */}
+      <div className="p-4 border rounded-lg space-y-4">
+        <div>
+          <div className="font-medium">Automatic Stop</div>
+          <div className="text-sm text-gray-600">
+            Stop and save a recording that was left running. You get a warning about a minute before, with an option to keep recording. Changes apply from the next recording.
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2 text-sm">
+            <span>Stop after</span>
+            <input
+              key={`silence-${preferences.session_guard.silence_minutes}`}
+              type="number"
+              min={1}
+              max={120}
+              defaultValue={preferences.session_guard.silence_minutes}
+              disabled={saving || !preferences.session_guard.stop_on_silence}
+              onBlur={e => {
+                const minutes = Math.round(Number(e.currentTarget.value));
+                if (Number.isFinite(minutes) && minutes !== preferences.session_guard.silence_minutes) {
+                  void handleGuardChange({ silence_minutes: minutes });
+                }
+              }}
+              onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+              aria-label="Minutes of silence before the recording stops"
+              className="w-16 px-2 py-1 border border-gray-300 rounded-md disabled:opacity-50"
+            />
+            <span>minutes without sound</span>
+          </div>
+          <Switch
+            checked={preferences.session_guard.stop_on_silence}
+            onCheckedChange={enabled => handleGuardChange({ stop_on_silence: enabled })}
+            disabled={saving}
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2 text-sm">
+            <span>Stop after</span>
+            <input
+              key={`max-${preferences.session_guard.max_duration_minutes}`}
+              type="number"
+              min={0.5}
+              max={12}
+              step={0.5}
+              defaultValue={minutesToHours(preferences.session_guard.max_duration_minutes)}
+              disabled={saving || !preferences.session_guard.stop_at_max_duration}
+              onBlur={e => {
+                const minutes = hoursToMinutes(Number(e.currentTarget.value));
+                if (Number.isFinite(minutes) && minutes !== preferences.session_guard.max_duration_minutes) {
+                  void handleGuardChange({ max_duration_minutes: minutes });
+                }
+              }}
+              onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+              aria-label="Maximum recording length in hours"
+              className="w-16 px-2 py-1 border border-gray-300 rounded-md disabled:opacity-50"
+            />
+            <span>hours in total</span>
+          </div>
+          <Switch
+            checked={preferences.session_guard.stop_at_max_duration}
+            onCheckedChange={enabled => handleGuardChange({ stop_at_max_duration: enabled })}
+            disabled={saving}
+          />
+        </div>
+      </div>
+
+      {/* Trailing-silence trim */}
+      <div className="flex items-center justify-between p-4 border rounded-lg">
+        <div className="flex-1">
+          <div className="font-medium">Trim Silence at the End</div>
+          <div className="text-sm text-gray-600">
+            When a recording is saved, cut the silent stretch at its end so transcription has less to process
+          </div>
+        </div>
+        <Switch
+          checked={preferences.trim_silent_tail}
+          onCheckedChange={handleTrimToggle}
+          disabled={saving}
         />
       </div>
 
