@@ -4,6 +4,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use anyhow::Result;
 
+use super::audio_activity::AudioActivity;
 use super::devices::AudioDevice;
 
 /// Device type for audio chunks
@@ -179,6 +180,7 @@ pub struct RecordingState {
     // Pause time tracking
     pause_start: Mutex<Option<Instant>>,
     total_pause_duration: Mutex<std::time::Duration>,
+    activity: AudioActivity,
 }
 
 /// Sentinel for `recording_start_nanos` meaning "not recording".
@@ -206,6 +208,7 @@ impl RecordingState {
             epoch: Instant::now(),
             pause_start: Mutex::new(None),
             total_pause_duration: Mutex::new(std::time::Duration::ZERO),
+            activity: AudioActivity::default(),
         })
     }
 
@@ -475,6 +478,11 @@ impl RecordingState {
         })
     }
 
+    /// Mixed-stream activity of this session, written by its pipeline.
+    pub fn activity(&self) -> &AudioActivity {
+        &self.activity
+    }
+
     pub fn get_total_pause_duration(&self) -> f64 {
         self.total_pause_duration.lock().unwrap().as_secs_f64()
     }
@@ -533,6 +541,7 @@ impl Default for RecordingState {
             epoch: Instant::now(),
             pause_start: Mutex::new(None),
             total_pause_duration: Mutex::new(std::time::Duration::ZERO),
+            activity: AudioActivity::default(),
         }
     }
 }

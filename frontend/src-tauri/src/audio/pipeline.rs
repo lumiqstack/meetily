@@ -7,6 +7,7 @@ use log::{debug, error, info, warn};
 use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
 
 use super::devices::AudioDevice;
+use super::audio_activity::WindowLevel;
 use super::recording_state::{AudioChunk, AudioError, RecordingState, DeviceType};
 use super::audio_processing::{audio_to_mono, LoudnessNormalizer, HighPassFilter};
 use super::vad::{ContinuousVadProcessor};
@@ -1211,6 +1212,10 @@ struct PipelineLogStats {
     duration_sum_ms: f64,
     duration_min_ms: Option<f64>,
     duration_max_ms: f64,
+    windows: u64,
+    sound_windows: u64,
+    level_min_dbfs: Option<f32>,
+    level_max_dbfs: Option<f32>,
 }
 
 impl PipelineLogStats {
@@ -1234,6 +1239,24 @@ impl PipelineLogStats {
             (VadOperation::Flush, true) => self.vad_flush_invalid_data_failures += 1,
             (VadOperation::Flush, false) => self.vad_flush_inference_failures += 1,
         }
+    }
+
+    fn record_window_level(&mut self, level: WindowLevel) {
+        self.windows += 1;
+        self.sound_windows += u64::from(level.sound);
+        self.level_min_dbfs = Some(self.level_min_dbfs.map_or(level.rms_dbfs, |min| min.min(level.rms_dbfs)));
+        self.level_max_dbfs = Some(self.level_max_dbfs.map_or(level.rms_dbfs, |max| max.max(level.rms_dbfs)));
+    }
+
+    /// Mixed-window levels, the evidence for tuning SOUND_THRESHOLD_DBFS.
+    fn window_levels(&self) -> String {
+        format!(
+            "sound_windows={}/{}, level_min_dbfs={:.1}, level_max_dbfs={:.1}",
+            self.sound_windows,
+            self.windows,
+            self.level_min_dbfs.unwrap_or(f32::NEG_INFINITY),
+            self.level_max_dbfs.unwrap_or(f32::NEG_INFINITY)
+        )
     }
 
     fn snapshot_and_reset(&mut self) -> Self {
@@ -1353,6 +1376,8 @@ impl AudioPipeline {
         // Note: target_chunk_duration_ms is ignored - VAD controls segmentation now
         let _ = target_chunk_duration_ms;
 
+        state.activity().begin(sample_rate);
+
         Ok(Self {
             receiver,
             transcription_sender,
@@ -1392,21 +1417,6 @@ impl AudioPipeline {
                 Some(chunk) => {
                     if self.last_summary_time.elapsed() >= std::time::Duration::from_secs(60) {
                         self.emit_log_summary(false);
-                    }
-
-                    // Nobody downstream: no VAD to feed, no encoder to write to,
-                    // and no live stream to send. Mixing here would be pure heat
-                    // — drop the samples and keep draining so the capture
-                    // threads never block.
-                    //
-                    // The live sender must be part of this test: with Gemini
-                    // Live the VAD processor is deliberately absent, so omitting
-                    // it here would skip mixing entirely and stream silence.
-                    if self.vad_processor.is_none()
-                        && self.recording_sender_for_mixed.is_none()
-                        && self.live_sender_for_mixed.is_none()
-                    {
-                        continue;
                     }
 
                     self.mix_chunk(chunk);
@@ -1508,6 +1518,8 @@ impl AudioPipeline {
         let mut mixed_with_gain = Vec::new();
         self.mixer
             .mix_window_into(&mic_window, &sys_window, &mut mixed_with_gain);
+        let level = self.state.activity().record_window(&mixed_with_gain);
+        self.log_stats.record_window_level(level);
 
         // Weight the window's label by its (mixed) energy so
         // loud speech outvotes quiet crosstalk per segment.
@@ -1675,11 +1687,11 @@ impl AudioPipeline {
             stats.duration_sum_ms / stats.emitted as f64
         };
         if final_summary {
-            info!("Audio pipeline summary; emitted={}, short={}, vad_process_invalid_data_failures={}, vad_process_inference_failures={}, vad_flush_invalid_data_failures={}, vad_flush_inference_failures={}, send_failures={}, mic_dropped_samples={}, system_dropped_samples={}, segment_min_ms={:.1}, segment_mean_ms={:.1}, segment_max_ms={:.1}", stats.emitted, stats.short, stats.vad_process_invalid_data_failures, stats.vad_process_inference_failures, stats.vad_flush_invalid_data_failures, stats.vad_flush_inference_failures, stats.send_failures, mic_dropped, system_dropped, stats.duration_min_ms.unwrap_or(0.0), mean_duration_ms, stats.duration_max_ms);
+            info!("Audio pipeline summary; emitted={}, short={}, vad_process_invalid_data_failures={}, vad_process_inference_failures={}, vad_flush_invalid_data_failures={}, vad_flush_inference_failures={}, send_failures={}, mic_dropped_samples={}, system_dropped_samples={}, segment_min_ms={:.1}, segment_mean_ms={:.1}, segment_max_ms={:.1}, {}", stats.emitted, stats.short, stats.vad_process_invalid_data_failures, stats.vad_process_inference_failures, stats.vad_flush_invalid_data_failures, stats.vad_flush_inference_failures, stats.send_failures, mic_dropped, system_dropped, stats.duration_min_ms.unwrap_or(0.0), mean_duration_ms, stats.duration_max_ms, stats.window_levels());
         } else if stats.vad_process_invalid_data_failures > 0 || stats.vad_process_inference_failures > 0 || stats.vad_flush_invalid_data_failures > 0 || stats.vad_flush_inference_failures > 0 || stats.send_failures > 0 || mic_dropped > 0 || system_dropped > 0 {
             warn!("Audio pipeline summary; emitted={}, short={}, vad_process_invalid_data_failures={}, vad_process_inference_failures={}, vad_flush_invalid_data_failures={}, vad_flush_inference_failures={}, send_failures={}, mic_dropped_samples={}, system_dropped_samples={}", stats.emitted, stats.short, stats.vad_process_invalid_data_failures, stats.vad_process_inference_failures, stats.vad_flush_invalid_data_failures, stats.vad_flush_inference_failures, stats.send_failures, mic_dropped, system_dropped);
         } else {
-            debug!("Audio pipeline summary; emitted={}, short={}, segment_min_ms={:.1}, segment_mean_ms={:.1}, segment_max_ms={:.1}", stats.emitted, stats.short, stats.duration_min_ms.unwrap_or(0.0), mean_duration_ms, stats.duration_max_ms);
+            debug!("Audio pipeline summary; emitted={}, short={}, segment_min_ms={:.1}, segment_mean_ms={:.1}, segment_max_ms={:.1}, {}", stats.emitted, stats.short, stats.duration_min_ms.unwrap_or(0.0), mean_duration_ms, stats.duration_max_ms, stats.window_levels());
         }
         self.last_summary_time = std::time::Instant::now();
     }
@@ -2060,6 +2072,108 @@ mod policy_tests {
         let covering = |t: f64| segments.iter().filter(|(s, e)| *s <= t && t < *e).count();
         assert_eq!(covering(4.4), 1, "speech in the partial window, segments: {segments:?}");
         assert_eq!(covering(3.0), 1, "speech before the partial window, segments: {segments:?}");
+    }
+
+    /// 1 s of silence then 2.7 s of speech, sent as paired mic/system capture
+    /// chunks the way the capture threads deliver them.
+    #[cfg(not(target_os = "linux"))]
+    fn send_silence_then_speech(audio_tx: &mpsc::UnboundedSender<AudioChunk>) {
+        let mut mic = vec![0.0f32; 48_000];
+        mic.extend(crate::audio::vad::tests::generate_voiced_speech(2.7, 48_000));
+        for (i, data) in mic.chunks(CHUNK).enumerate() {
+            let timestamp = (i + 1) as f64 * CHUNK as f64 / 48_000.0;
+            let gap = if i == 0 { None } else { Some(0.0) };
+            for (device_type, data) in [
+                (DeviceType::Microphone, data.to_vec()),
+                (DeviceType::System, vec![0.0f32; data.len()]),
+            ] {
+                audio_tx
+                    .send(AudioChunk {
+                        capture_gap: gap,
+                        data,
+                        sample_rate: 48_000,
+                        timestamp,
+                        chunk_id: i as u64,
+                        device_type,
+                        dominant_source: None,
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    /// With realtime transcription off and auto-save off nothing consumes the
+    /// mixed audio, yet the recording guard still needs to hear it, or it
+    /// would see permanent silence and stop a live meeting.
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn tracker_advances_with_transcription_off_and_no_sinks() {
+        let state = RecordingState::new();
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel::<AudioChunk>();
+        let (transcription_tx, _transcription_rx) = mpsc::unbounded_channel::<AudioChunk>();
+        let pipeline = AudioPipeline::new(
+            audio_rx,
+            transcription_tx,
+            state.clone(),
+            0,
+            48_000,
+            "mic".to_string(),
+            crate::audio::device_detection::InputDeviceKind::Wired,
+            "system".to_string(),
+            crate::audio::device_detection::InputDeviceKind::Wired,
+            false,
+        )
+        .expect("pipeline construction");
+
+        send_silence_then_speech(&audio_tx);
+        drop(audio_tx);
+        pipeline.run().await.expect("pipeline run");
+
+        let snapshot = state.activity().snapshot();
+        assert_eq!(snapshot.now.as_duration(), std::time::Duration::from_millis(3_700));
+        let last_sound = snapshot.last_sound.expect("speech counts as sound").as_duration();
+        assert!(
+            last_sound > std::time::Duration::from_secs(3),
+            "last sound at {last_sound:?}"
+        );
+    }
+
+    /// The tracker clock is the clock of audio.mp4: every sample offered to
+    /// the encoder, including the partial window flushed on stop, and no other.
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn tracker_clock_equals_samples_sent_to_encoder() {
+        let state = RecordingState::new();
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel::<AudioChunk>();
+        let (transcription_tx, _transcription_rx) = mpsc::unbounded_channel::<AudioChunk>();
+        let mut pipeline = AudioPipeline::new(
+            audio_rx,
+            transcription_tx,
+            state.clone(),
+            0,
+            48_000,
+            "mic".to_string(),
+            crate::audio::device_detection::InputDeviceKind::Wired,
+            "system".to_string(),
+            crate::audio::device_detection::InputDeviceKind::Wired,
+            false,
+        )
+        .expect("pipeline construction");
+        let (recording_tx, mut recording_rx) = mpsc::unbounded_channel::<AudioChunk>();
+        pipeline.recording_sender_for_mixed = Some(recording_tx);
+
+        send_silence_then_speech(&audio_tx);
+        drop(audio_tx);
+        pipeline.run().await.expect("pipeline run");
+
+        let mut encoder_samples = 0u64;
+        while let Ok(chunk) = recording_rx.try_recv() {
+            encoder_samples += chunk.data.len() as u64;
+        }
+        assert_eq!(
+            state.activity().snapshot().now,
+            crate::audio::audio_activity::AudioPosition::new(encoder_samples, 48_000)
+        );
     }
 
     #[cfg(not(target_os = "linux"))]
