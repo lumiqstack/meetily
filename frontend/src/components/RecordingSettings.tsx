@@ -378,7 +378,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
             <input
               key={`silence-${preferences.session_guard.silence_minutes}`}
               type="number"
-              min={1}
+              min={2}
               max={120}
               defaultValue={preferences.session_guard.silence_minutes}
               disabled={saving || !preferences.session_guard.stop_on_silence}

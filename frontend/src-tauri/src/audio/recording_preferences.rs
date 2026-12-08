@@ -43,7 +43,9 @@ fn default_true() -> bool {
     true
 }
 
-pub const SILENCE_MINUTES_RANGE: std::ops::RangeInclusive<u32> = 1..=120;
+/// Starts above the 60 s warning lead: at 1 minute the warning would show from
+/// the first second of every recording.
+pub const SILENCE_MINUTES_RANGE: std::ops::RangeInclusive<u32> = 2..=120;
 pub const MAX_DURATION_MINUTES_RANGE: std::ops::RangeInclusive<u32> = 5..=720;
 
 /// When a forgotten recording stops itself. Each limit has its own switch so
@@ -1129,12 +1131,12 @@ mod session_guard_preference_tests {
         assert_eq!(
             prefs.policy(),
             GuardPolicy {
-                silence: Some(Duration::from_secs(60)),
+                silence: Some(Duration::from_secs(2 * 60)),
                 max_duration: Some(Duration::from_secs(5 * 60)),
             }
         );
         prefs.clamp();
-        assert_eq!((prefs.silence_minutes, prefs.max_duration_minutes), (1, 5));
+        assert_eq!((prefs.silence_minutes, prefs.max_duration_minutes), (2, 5));
         prefs.silence_minutes = 100_000;
         prefs.max_duration_minutes = 100_000;
         prefs.clamp();

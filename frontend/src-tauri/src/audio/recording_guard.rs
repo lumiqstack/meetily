@@ -352,14 +352,15 @@ async fn notify<R: Runtime>(app: &AppHandle<R>, body: String) {
 /// accepted it; false when the warning is gone or the recording has stopped.
 #[tauri::command]
 pub async fn keep_recording(warning_id: WarningId) -> Result<bool, String> {
-    let Some(inbox) = current_session().and_then(|session| session.guard_inbox().cloned()) else {
-        return Ok(false);
+    let accepted = match current_session().and_then(|session| session.guard_inbox().cloned()) {
+        Some(inbox) => {
+            let (reply, accepted) = oneshot::channel();
+            inbox.send(GuardRequest::Keep(warning_id, reply)).is_ok() && accepted.await.unwrap_or(false)
+        }
+        None => false,
     };
-    let (reply, accepted) = oneshot::channel();
-    if inbox.send(GuardRequest::Keep(warning_id, reply)).is_err() {
-        return Ok(false);
-    }
-    Ok(accepted.await.unwrap_or(false))
+    info!("Keep recording requested for {:?}: accepted={}", warning_id, accepted);
+    Ok(accepted)
 }
 
 #[cfg(test)]
