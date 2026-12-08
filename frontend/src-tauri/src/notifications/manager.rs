@@ -310,6 +310,9 @@ impl<R: Runtime> NotificationManager<R> {
             NotificationType::PipelineAuthRequired => {
                 settings.notification_preferences.show_pipeline_alerts
             }
+            // Only sent when the user's own recording limits fire; turning the
+            // limits off is how to silence it.
+            NotificationType::RecordingGuard => true,
             NotificationType::Test => true, // Always show test notifications
         }
     }

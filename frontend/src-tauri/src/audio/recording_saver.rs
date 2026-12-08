@@ -5,10 +5,12 @@ use log::{info, warn, error};
 use tauri::{AppHandle, Runtime, Emitter};
 use tokio::sync::mpsc;
 use serde::{Serialize, Deserialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::audio_activity::AudioActivitySnapshot;
 use super::recording_state::AudioChunk;
+use super::tail_trim::{keep_until, trim_silent_tail, TrimOutcome};
 use super::audio_processing::create_meeting_folder;
 use super::incremental_saver::IncrementalAudioSaver;
 
@@ -43,6 +45,9 @@ pub struct MeetingMetadata {
     pub transcript_file: String,
     pub sample_rate: u32,
     pub status: String,  // "recording", "completed", "error"
+    /// Seconds of silent tail cut from audio.mp4 when the recording was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trimmed_tail_seconds: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +184,7 @@ pub struct RecordingSaver {
     accumulation_task: Option<AccumulationTask>,
     /// True when this recording promised to keep audio (auto_save).
     save_audio: bool,
+    trim_silent_tail: bool,
 }
 
 impl RecordingSaver {
@@ -192,6 +198,7 @@ impl RecordingSaver {
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
             accumulation_task: None,
             save_audio: false,
+            trim_silent_tail: true,
         }
     }
 
@@ -207,6 +214,10 @@ impl RecordingSaver {
     /// had no effect on where recordings actually landed.
     pub fn set_save_folder(&mut self, folder: Option<PathBuf>) {
         self.save_folder = folder;
+    }
+
+    pub fn set_trim_silent_tail(&mut self, on: bool) {
+        self.trim_silent_tail = on;
     }
 
     /// Set device information in metadata
@@ -376,6 +387,7 @@ impl RecordingSaver {
             transcript_file: "transcripts.json".to_string(),
             sample_rate: 48000,
             status: "recording".to_string(),
+            trimmed_tail_seconds: None,
         };
 
         // Write initial metadata.json
@@ -473,7 +485,8 @@ impl RecordingSaver {
     pub async fn stop_and_save<R: Runtime>(
         &mut self,
         app: &AppHandle<R>,
-        recording_duration: Option<f64>
+        recording_duration: Option<f64>,
+        activity: AudioActivitySnapshot,
     ) -> Result<Option<String>, String> {
         info!("Stopping recording saver");
 
@@ -525,6 +538,12 @@ impl RecordingSaver {
             return Err("No incremental saver initialized".to_string());
         };
 
+        let trimmed_tail_seconds = if self.trim_silent_tail {
+            self.trim_tail(&final_audio_path, activity).await
+        } else {
+            None
+        };
+
         // Save final transcripts.json with validation
         if let Some(folder) = &self.meeting_folder {
             if let Err(e) = Self::write_transcripts_json(&self.transcript_segments, folder) {
@@ -545,6 +564,7 @@ impl RecordingSaver {
         if let (Some(folder), Some(mut metadata)) = (&self.meeting_folder, self.metadata.clone()) {
             metadata.status = "completed".to_string();
             metadata.completed_at = Some(chrono::Utc::now().to_rfc3339());
+            metadata.trimmed_tail_seconds = trimmed_tail_seconds;
 
             // Use actual recording duration from RecordingState (more accurate than transcript segments)
             // Falls back to last transcript segment if duration not provided
@@ -584,6 +604,38 @@ impl RecordingSaver {
         }
 
         Ok(Some(final_audio_path.to_string_lossy().to_string()))
+    }
+
+    /// Cut the silent tail of the finalized audio; returns the seconds cut.
+    /// A failed trim leaves the file as it was and never fails the save.
+    async fn trim_tail(&self, audio: &Path, activity: AudioActivitySnapshot) -> Option<f64> {
+        let last_segment_end = self
+            .transcript_segments
+            .lock()
+            .ok()?
+            .iter()
+            .map(|segment| segment.audio_end_time)
+            .filter(|end| end.is_finite())
+            .reduce(f64::max);
+        let Some(keep) = keep_until(activity.last_sound, last_segment_end) else {
+            info!("Tail trim skipped: no sound or transcript in this recording");
+            return None;
+        };
+        let path = audio.to_path_buf();
+        match tokio::task::spawn_blocking(move || trim_silent_tail(&path, keep)).await {
+            Ok(TrimOutcome::Trimmed { from, to }) => {
+                info!("Tail trim: audio cut from {:.1}s to {:.1}s", from.as_secs_f64(), to.as_secs_f64());
+                Some(from.saturating_sub(to).as_secs_f64())
+            }
+            Ok(outcome) => {
+                info!("Tail trim: {:?}", outcome);
+                None
+            }
+            Err(e) => {
+                warn!("Tail trim task failed: {}", e);
+                None
+            }
+        }
     }
 
     /// Wind down after a start that failed once the writer was running: the
@@ -795,6 +847,7 @@ mod drain_tests {
             transcript_file: "transcripts.json".to_string(),
             sample_rate: 48000,
             status: "recording".to_string(),
+            trimmed_tail_seconds: None,
         });
         let checkpoints = dir.path().join(".checkpoints");
         std::fs::create_dir_all(&checkpoints).unwrap();

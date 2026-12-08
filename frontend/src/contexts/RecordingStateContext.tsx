@@ -5,6 +5,8 @@ import { recordingService } from '@/services/recordingService';
 import { toast } from 'sonner';
 import { listen } from '@tauri-apps/api/event';
 import { resolveDeviceLabel } from '@/lib/audioDevices';
+import { invoke } from '@tauri-apps/api/core';
+import { RECORDING_GUARD_EVENT, handleGuardEvent, parseGuardEvent } from '@/lib/recording-guard';
 
 /**
  * Recording state synchronized with backend
@@ -72,6 +74,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
   });
 
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const guardToastIds = useRef(new Set<string>());
 
   // NEW: Status setter with logging
   // Stable identity: reads previous status from the setState updater instead of
@@ -205,6 +208,9 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         // Recording stopped
         const unlistenStopped = await recordingService.onRecordingStopped((payload) => {
           console.log('[RecordingStateContext] Recording stopped event:', payload);
+          // Any stop retires an outstanding "will stop soon" warning.
+          guardToastIds.current.forEach(id => toast.dismiss(id));
+          guardToastIds.current.clear();
           setState(prev => {
             // Set status to STOPPING if not already in stop flow
             // This ensures smooth UI transition for tray/keyboard stops
@@ -267,6 +273,34 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
       unsubscribers.forEach(unsub => unsub());
       stopPolling();
     };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    listen<unknown>(RECORDING_GUARD_EVENT, ({ payload }) => {
+      if (cancelled) return;
+      const event = parseGuardEvent(payload);
+      if (!event) return;
+      handleGuardEvent(event, {
+        warn: (id, text, onKeep) => {
+          guardToastIds.current.add(id);
+          toast.warning(text.title, {
+            id,
+            description: text.description,
+            duration: Infinity,
+            action: { label: 'Keep recording', onClick: onKeep },
+          });
+        },
+        dismiss: id => {
+          guardToastIds.current.delete(id);
+          toast.dismiss(id);
+        },
+        info: text => toast.info(text.title, { description: text.description, duration: 10000 }),
+        keepRecording: warningId => invoke<boolean>('keep_recording', { warningId }),
+      });
+    }).then(fn => { if (cancelled) fn(); else unlisten = fn; }).catch(console.error);
+    return () => { cancelled = true; unlisten?.(); };
   }, []);
 
   useEffect(() => {

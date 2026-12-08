@@ -15,6 +15,9 @@ pub mod device_detection;
 
 // New simplified audio system
 pub mod recording_state;
+pub mod audio_activity;
+pub mod recording_guard;
+pub mod tail_trim;
 pub mod source_attribution;
 pub mod pipeline;
 pub mod stream;

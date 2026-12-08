@@ -1,6 +1,7 @@
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::Duration;
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_store::StoreExt;
 
@@ -10,6 +11,7 @@ use log::error;
 
 #[cfg(target_os = "macos")]
 use crate::audio::capture::AudioCaptureBackend;
+use crate::audio::recording_guard::GuardPolicy;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RecordingPreferences {
@@ -30,6 +32,60 @@ pub struct RecordingPreferences {
     #[cfg(target_os = "macos")]
     #[serde(default)]
     pub system_audio_backend: Option<String>,
+    #[serde(default)]
+    pub session_guard: SessionGuardPrefs,
+    /// Cut the silent tail of audio.mp4 when a recording is saved.
+    #[serde(default = "default_true")]
+    pub trim_silent_tail: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Starts above the 60 s warning lead: at 1 minute the warning would show from
+/// the first second of every recording.
+pub const SILENCE_MINUTES_RANGE: std::ops::RangeInclusive<u32> = 2..=120;
+pub const MAX_DURATION_MINUTES_RANGE: std::ops::RangeInclusive<u32> = 5..=720;
+
+/// When a forgotten recording stops itself. Each limit has its own switch so
+/// turning it off and on again keeps the user's number.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SessionGuardPrefs {
+    pub stop_on_silence: bool,
+    pub silence_minutes: u32,
+    pub stop_at_max_duration: bool,
+    pub max_duration_minutes: u32,
+}
+
+impl Default for SessionGuardPrefs {
+    fn default() -> Self {
+        Self {
+            stop_on_silence: true,
+            silence_minutes: 10,
+            stop_at_max_duration: true,
+            max_duration_minutes: 240,
+        }
+    }
+}
+
+impl SessionGuardPrefs {
+    pub fn clamp(&mut self) {
+        let clamp = |value: u32, range: &std::ops::RangeInclusive<u32>| value.clamp(*range.start(), *range.end());
+        self.silence_minutes = clamp(self.silence_minutes, &SILENCE_MINUTES_RANGE);
+        self.max_duration_minutes = clamp(self.max_duration_minutes, &MAX_DURATION_MINUTES_RANGE);
+    }
+
+    pub fn policy(&self) -> GuardPolicy {
+        let mut prefs = self.clone();
+        prefs.clamp();
+        let minutes = |m: u32| Duration::from_secs(u64::from(m) * 60);
+        GuardPolicy {
+            silence: prefs.stop_on_silence.then(|| minutes(prefs.silence_minutes)),
+            max_duration: prefs.stop_at_max_duration.then(|| minutes(prefs.max_duration_minutes)),
+        }
+    }
 }
 
 impl Default for RecordingPreferences {
@@ -45,6 +101,8 @@ impl Default for RecordingPreferences {
             preferred_system_device: None,
             #[cfg(target_os = "macos")]
             system_audio_backend: Some("coreaudio".to_string()),
+            session_guard: SessionGuardPrefs::default(),
+            trim_silent_tail: true,
         }
     }
 }
@@ -344,6 +402,7 @@ pub async fn save_recording_preferences<R: Runtime>(
         }
     }
     normalize_legacy_preferences(&mut normalized).await;
+    normalized.session_guard.clamp();
     let preferences = &normalized;
 
     // Serialize preferences to JSON value
@@ -1005,5 +1064,101 @@ mod device_preference_tests {
         normalize_device_preferences(&mut prefs, &[AudioDevice::new("BlackHole".into(), DeviceType::Output)]);
         assert_eq!(prefs.preferred_system_device.as_deref(), Some("BlackHole"));
         assert_eq!(prefs.device_selection_version[1], 1);
+    }
+}
+
+#[cfg(test)]
+mod session_guard_preference_tests {
+    use super::*;
+
+    /// A preferences file written before these settings existed must load
+    /// with their defaults and keep every other setting, not fall back to
+    /// all defaults.
+    #[test]
+    fn prefs_without_guard_fields_load_defaults() {
+        let stored = serde_json::json!({
+            "save_folder": "/meetings",
+            "auto_save": false,
+            "file_format": "mp4",
+            "device_selection_version": [1, 1],
+            "preferred_mic_device": "USB Mic",
+            "preferred_system_device": null
+        });
+        let prefs: RecordingPreferences = serde_json::from_value(stored).expect("old file loads");
+        assert_eq!(prefs.save_folder, PathBuf::from("/meetings"));
+        assert!(!prefs.auto_save);
+        assert_eq!(prefs.preferred_mic_device.as_deref(), Some("USB Mic"));
+        assert_eq!(prefs.session_guard, SessionGuardPrefs::default());
+        assert!(prefs.trim_silent_tail);
+        assert_eq!(
+            prefs.session_guard.policy(),
+            GuardPolicy {
+                silence: Some(Duration::from_secs(10 * 60)),
+                max_duration: Some(Duration::from_secs(240 * 60)),
+            }
+        );
+    }
+
+    /// A guard object missing some fields (older or newer build) fills the
+    /// rest from defaults instead of failing the whole file.
+    #[test]
+    fn prefs_partial_guard_object_fills_defaults() {
+        let stored = serde_json::json!({
+            "save_folder": "/meetings",
+            "auto_save": true,
+            "file_format": "mp4",
+            "session_guard": { "silence_minutes": 25 },
+            "trim_silent_tail": false
+        });
+        let prefs: RecordingPreferences = serde_json::from_value(stored).expect("partial object loads");
+        assert_eq!(
+            prefs.session_guard,
+            SessionGuardPrefs { silence_minutes: 25, ..SessionGuardPrefs::default() }
+        );
+        assert!(!prefs.trim_silent_tail);
+    }
+
+    /// Values below the floor (a typo of 0, a hand-edited file) must not
+    /// stop recordings within seconds.
+    #[test]
+    fn prefs_clamp_out_of_range() {
+        let mut prefs = SessionGuardPrefs {
+            stop_on_silence: true,
+            silence_minutes: 0,
+            stop_at_max_duration: true,
+            max_duration_minutes: 1,
+        };
+        assert_eq!(
+            prefs.policy(),
+            GuardPolicy {
+                silence: Some(Duration::from_secs(2 * 60)),
+                max_duration: Some(Duration::from_secs(5 * 60)),
+            }
+        );
+        prefs.clamp();
+        assert_eq!((prefs.silence_minutes, prefs.max_duration_minutes), (2, 5));
+        prefs.silence_minutes = 100_000;
+        prefs.max_duration_minutes = 100_000;
+        prefs.clamp();
+        assert_eq!(
+            (prefs.silence_minutes, prefs.max_duration_minutes),
+            (*SILENCE_MINUTES_RANGE.end(), *MAX_DURATION_MINUTES_RANGE.end())
+        );
+    }
+
+    /// Turning a limit off disables it but keeps the number for when it is
+    /// turned back on.
+    #[test]
+    fn prefs_disable_keeps_minutes() {
+        let prefs = SessionGuardPrefs {
+            stop_on_silence: false,
+            silence_minutes: 25,
+            stop_at_max_duration: false,
+            max_duration_minutes: 90,
+        };
+        assert!(prefs.policy().is_off());
+        let reloaded: SessionGuardPrefs =
+            serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+        assert_eq!(reloaded, prefs);
     }
 }
