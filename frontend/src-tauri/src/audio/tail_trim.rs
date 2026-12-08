@@ -99,8 +99,9 @@ fn trim_via(audio: &Path, tmp: &Path, keep_until: Duration) -> TrimOutcome {
         return TrimOutcome::Skipped(TrimSkip::VerifyFailed { expected_at_least: keep_until, got: trimmed });
     }
 
-    // The new bytes must be durable before the name points at them.
-    if let Err(e) = std::fs::File::open(tmp).and_then(|f| f.sync_all()) {
+    // The new bytes must be durable before the name points at them. Opened
+    // for writing because Windows refuses to flush a read-only handle.
+    if let Err(e) = std::fs::OpenOptions::new().write(true).open(tmp).and_then(|f| f.sync_all()) {
         return TrimOutcome::Skipped(TrimSkip::ReplaceFailed(e.to_string()));
     }
     if let Err(e) = std::fs::rename(tmp, audio) {
