@@ -285,6 +285,33 @@ async fn orphans_never_include_folders_a_meeting_uses() {
     assert_eq!(recent[0].hold, Some(HoldReason::RecentlyActive));
 }
 
+/// One recordings folder stored under two spellings, as when the app data
+/// folder is a junction: rows written through the link and rows written with
+/// the real path must both account for their folders.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_meeting_stored_through_a_link_is_not_an_orphan_under_the_real_folder() {
+    let pool = test_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("real");
+    let link = tmp.path().join("link");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let (through_link, _) = recorded(&real, "Through link");
+    insert_meeting(&pool, "via-link", Some(&link.join(through_link.file_name().unwrap()))).await;
+    let (by_real_path, _) = recorded(&real, "By real path");
+    insert_meeting(&pool, "via-real", Some(&by_real_path)).await;
+    let (orphan, _) = recorded(&real, "Orphan");
+
+    for roots in [vec![real.clone()], vec![link.clone()], vec![link.clone(), real.clone()]] {
+        let index = FolderIndex::load(&pool, roots).await.unwrap();
+        let found = orphans::find_orphans(&index, &Activity::idle(), later());
+        let keys: Vec<FolderKey> = found.iter().map(|o| FolderKey::of(&o.folder)).collect();
+        assert_eq!(keys, vec![FolderKey::of(&orphan)]);
+    }
+}
+
 #[tokio::test]
 async fn purge_removes_an_old_orphan_and_ignores_paths_outside_the_scan() {
     let _serial = global_coordinator_test_lock();

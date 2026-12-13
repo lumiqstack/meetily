@@ -67,6 +67,15 @@ export function PreferenceSettings() {
   const [pipelineSettings, setPipelineSettings] = useState<PipelineSettings | null>(null);
   const [isSavingPipeline, setIsSavingPipeline] = useState(false);
   const hasTrackedViewRef = useRef(false);
+  const [recordingsFolder, setRecordingsFolder] = useState<string | null>(null);
+
+  // The folder chosen in Recordings settings, which is the one Open Folder opens.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    invoke<{ save_folder: string }>('get_recording_preferences')
+      .then(prefs => setRecordingsFolder(prefs.save_folder || null))
+      .catch(error => console.error('Failed to load the recordings folder:', error));
+  }, []);
 
   // Lazy load preferences on mount (only loads if not already cached)
   useEffect(() => {
@@ -452,7 +461,7 @@ export function PreferenceSettings() {
           <div className="p-4 border rounded-lg bg-gray-50">
             <div className="font-medium mb-2">Meeting Recordings</div>
             <div className="text-sm text-gray-600 mb-3 break-all font-mono text-xs">
-              {storageLocations?.recordings || 'Loading...'}
+              {recordingsFolder || storageLocations?.recordings || 'Loading...'}
             </div>
             <button
               onClick={() => handleOpenFolder('recordings')}
