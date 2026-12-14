@@ -41,8 +41,14 @@ mock.module('@tauri-apps/api/event', () => ({ ...originalEvent, listen: async ()
 
 const MB = 1024 * 1024;
 let status: unknown;
-const invoke = mock(async (command: string): Promise<unknown> => {
+let kept = false;
+const invoke = mock(async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
   if (command === 'recordings_audio_status') return status;
+  if (command === 'recordings_keep_audio') return kept;
+  if (command === 'recordings_set_keep_audio') {
+    kept = (args as { keep: boolean }).keep;
+    return null;
+  }
   if (command === 'recordings_purge') {
     status = { state: 'absent', reason: { code: 'no_audio_files', text: 'This meeting has no audio on this computer, so it cannot be enhanced.' } };
     return { freed_bytes: 48 * MB, purged_meetings: ['m1'], purged_orphans: 0, skipped: [], failed: [] };
@@ -76,7 +82,10 @@ async function render() {
 }
 
 describe('meeting detail audio buttons', () => {
-  beforeEach(() => invoke.mockClear());
+  beforeEach(() => {
+    invoke.mockClear();
+    kept = false;
+  });
 
   test('absent audio blocks Enhance with the reason and hides Remove audio', async () => {
     status = { state: 'absent', reason: { code: 'no_audio_files', text: 'This meeting has no audio on this computer, so it cannot be enhanced.' } };
@@ -121,5 +130,36 @@ describe('meeting detail audio buttons', () => {
     ]);
     expect(button(r, 'Remove audio')).toBeUndefined();
     expect(button(r, 'Enhance').props['aria-disabled']).toBe(true);
+  });
+
+  test('audio removed by the clean-up says so on the page and offers no audio buttons', async () => {
+    const text = "This meeting's audio was removed by the automatic clean-up of old audio (Settings, Storage).";
+    status = { state: 'absent', reason: { code: 'removed_by_retention', text } };
+    const r = await render();
+    expect(textOf(r.root.find((n) => n.props['data-audio-removed'] === true))).toBe(text);
+    expect(button(r, 'Enhance').props.title).toBe(text);
+    expect(button(r, 'Remove audio')).toBeUndefined();
+    expect(button(r, 'Keep audio')).toBeUndefined();
+  });
+
+  test('audio that was never there shows no removal note', async () => {
+    status = { state: 'absent', reason: { code: 'no_audio_files', text: 'This meeting has no audio on this computer.' } };
+    const r = await render();
+    expect(r.root.findAll((n) => n.props['data-audio-removed'] === true)).toHaveLength(0);
+  });
+
+  test('Keep audio marks this meeting and shows it as kept', async () => {
+    status = { state: 'removable', bytes: 48 * MB };
+    const r = await render();
+    const keep = button(r, 'Keep audio');
+    expect(keep.props['aria-pressed']).toBe(false);
+
+    await act(async () => { keep.props.onClick(); });
+    await flush();
+    expect(invoke.mock.calls.find((c) => c[0] === 'recordings_set_keep_audio')).toEqual([
+      'recordings_set_keep_audio',
+      { meetingId: 'm1', keep: true },
+    ]);
+    expect(button(r, 'Kept').props['aria-pressed']).toBe(true);
   });
 });

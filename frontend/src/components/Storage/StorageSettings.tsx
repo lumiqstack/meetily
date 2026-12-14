@@ -5,6 +5,7 @@ import { listen } from '@tauri-apps/api/event';
 import { ChevronDown, ChevronRight, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
+import { AudioRetentionCard } from './AudioRetentionCard';
 import { PurgeConfirmDialog } from './PurgeConfirmDialog';
 import {
   EMPTY_SELECTION,
@@ -48,6 +49,11 @@ function MeetingRow({ row, selected, onChange }: { row: MeetingAudio; selected: 
         <div className="truncate text-sm font-medium">{row.title}</div>
         <div className="text-xs text-gray-500">
           {formatDate(row.created_at)}
+          {row.kept && (
+            <span data-kept className="ml-2 text-blue-700" title="The automatic clean-up never removes this audio">
+              Keep audio
+            </span>
+          )}
           {held && <span data-reason className="ml-2 text-amber-700">{held.text}</span>}
         </div>
       </div>
@@ -179,6 +185,8 @@ export function StorageSettings() {
           <RefreshCw />
         </Button>
       </div>
+
+      <AudioRetentionCard />
 
       <div className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">

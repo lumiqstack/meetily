@@ -60,13 +60,19 @@ pub(crate) fn find_orphans(index: &FolderIndex, activity: &Activity, now: System
     orphans
 }
 
-/// Where recordings are or were saved by configuration: `save_folder`, the
-/// default and historical recordings folders, and the data root (as a guard,
-/// so a meeting row pointing at it is never treated as a meeting folder).
-pub(crate) fn configured_roots(save_folder: Option<&Path>) -> Vec<PathBuf> {
+/// Where recordings are or were saved by configuration: `save_folder` and
+/// the default and historical recordings folders.
+pub(crate) fn recordings_folders(save_folder: Option<&Path>) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = save_folder.map(Path::to_path_buf).into_iter().collect();
     roots.push(crate::storage::default_recordings_dir());
     roots.push(crate::storage::historical_recordings_dir());
+    roots
+}
+
+/// `recordings_folders` plus the data root (as a guard, so a meeting row
+/// pointing at it is never treated as a meeting folder).
+pub(crate) fn configured_roots(save_folder: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = recordings_folders(save_folder);
     roots.push(crate::storage::root());
     roots
 }

@@ -3,7 +3,9 @@ import { invoke } from '@tauri-apps/api/core';
 // Mirrors the wire types in src-tauri/src/recordings/mod.rs. Rust owns every
 // reason sentence; the UI shows `text` and never maps codes to words.
 
-export type AbsentCode = 'no_folder' | 'folder_missing' | 'no_audio_files' | 'online_only';
+export type AbsentCode =
+  | 'no_folder' | 'folder_missing' | 'no_audio_files' | 'online_only'
+  | 'removed_by_user' | 'removed_by_retention';
 export type HoldCode =
   | 'not_transcribed' | 'transcript_incomplete'
   | 'recording' | 'transcribing' | 'interrupted_job'
@@ -18,7 +20,14 @@ export type AudioStatus =
   | { state: 'held'; bytes: number; reason: HoldReason }
   | { state: 'removable'; bytes: number };
 
-export interface MeetingAudio { meeting_id: string; title: string; created_at: string; audio: AudioStatus }
+export interface MeetingAudio {
+  meeting_id: string;
+  title: string;
+  created_at: string;
+  audio: AudioStatus;
+  /** Exempt from the automatic clean-up of old audio. */
+  kept: boolean;
+}
 export interface OrphanFolder { folder: string; name: string; modified_at: string; bytes: number; hold: HoldReason | null }
 export interface Volume { mount_point: string; free_bytes: number; total_bytes: number; audio_bytes: number }
 export interface Survey { meetings: MeetingAudio[]; orphans: OrphanFolder[]; volumes: Volume[]; audio_bytes: number }
@@ -47,6 +56,9 @@ export type DeleteMeetingReport =
 export const surveyRecordings = () => invoke<Survey>('recordings_survey');
 export const meetingAudioStatus = (meetingId: string) =>
   invoke<AudioStatus>('recordings_audio_status', { meetingId });
+export const meetingKeepsAudio = (meetingId: string) => invoke<boolean>('recordings_keep_audio', { meetingId });
+export const setMeetingKeepsAudio = (meetingId: string, keep: boolean) =>
+  invoke<void>('recordings_set_keep_audio', { meetingId, keep });
 /** Sends ids and orphan lookup keys only; Rust re-checks every target before deleting. */
 export const purgeRecordings = (request: Selection) => invoke<PurgeReport>('recordings_purge', { request });
 

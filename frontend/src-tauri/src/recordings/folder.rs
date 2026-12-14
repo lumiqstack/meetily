@@ -121,6 +121,8 @@ const APP_FILES: &[&str] = &[
     ".metadata.json.tmp",
     ".transcripts.json.tmp",
     crate::audio::tail_trim::TRIM_TEMP_NAME,
+    super::audio_files::REMOVED_MARKER,
+    super::audio_files::KEEP_MARKER,
     ".DS_Store",
     "Thumbs.db",
 ];
@@ -156,7 +158,7 @@ pub(super) fn remove_meeting_folder(folder: &Path) -> FolderRemoval {
             let deleted = files.delete_all();
             (deleted.freed_bytes, deleted.failed)
         }
-        Ok(Scan::Empty | Scan::OnlineOnlyFolder) => (0, Vec::new()),
+        Ok(Scan::Empty | Scan::Removed(_) | Scan::OnlineOnlyFolder) => (0, Vec::new()),
         Err(e) => return FolderRemoval::Failed { freed_bytes: 0, failed: vec![format!("{:?}", e.kind())] },
     };
 

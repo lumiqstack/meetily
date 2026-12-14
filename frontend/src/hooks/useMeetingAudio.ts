@@ -1,25 +1,41 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
-import { meetingAudioStatus, purgeRecordings, purgeResultText, type AudioStatus } from '@/lib/recordings';
+import {
+  meetingAudioStatus,
+  meetingKeepsAudio,
+  purgeRecordings,
+  purgeResultText,
+  setMeetingKeepsAudio,
+  type AudioStatus,
+} from '@/lib/recordings';
 
-/** The audio status of one meeting, kept fresh on `meetings-changed`. */
+/** The audio status of one meeting and its keep-audio mark, kept fresh on `meetings-changed`. */
 export function useMeetingAudio(meetingId?: string) {
   const [audio, setAudio] = useState<AudioStatus>();
+  const [kept, setKept] = useState(false);
   const latest = useRef(0);
 
   const refresh = useCallback(async () => {
     const request = ++latest.current;
     if (!meetingId) {
       setAudio(undefined);
+      setKept(false);
       return;
     }
     try {
       const status = await meetingAudioStatus(meetingId);
-      if (request === latest.current) setAudio(status);
+      const keeps = status.state === 'absent' ? false : await meetingKeepsAudio(meetingId);
+      if (request === latest.current) {
+        setAudio(status);
+        setKept(keeps);
+      }
     } catch (error) {
       console.error('Failed to read meeting audio status:', error);
-      if (request === latest.current) setAudio(undefined);
+      if (request === latest.current) {
+        setAudio(undefined);
+        setKept(false);
+      }
     }
   }, [meetingId]);
 
@@ -59,5 +75,20 @@ export function useMeetingAudio(meetingId?: string) {
     await refresh();
   }, [meetingId, refresh]);
 
-  return { audio, removeAudio };
+  const setKeepAudio = useCallback(async (keep: boolean) => {
+    if (!meetingId) return;
+    try {
+      await setMeetingKeepsAudio(meetingId, keep);
+      toast.success(keep ? 'This audio will be kept' : 'This audio is no longer kept', {
+        description: keep
+          ? 'The automatic clean-up of old audio will skip this meeting.'
+          : 'The automatic clean-up may remove it once the meeting is old enough.',
+      });
+    } catch (error) {
+      toast.error('Keep audio was not changed', { description: error instanceof Error ? error.message : String(error) });
+    }
+    await refresh();
+  }, [meetingId, refresh]);
+
+  return { audio, kept, removeAudio, setKeepAudio };
 }

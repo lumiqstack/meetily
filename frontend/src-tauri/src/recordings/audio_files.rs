@@ -1,9 +1,64 @@
 use crate::audio::constants::AUDIO_EXTENSIONS;
+use serde::{Deserialize, Serialize};
 use std::fs::FileType;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const CHECKPOINTS_DIR: &str = ".checkpoints";
+
+/// Written into a meeting folder when its audio is removed, so the meeting
+/// can say why it has none. Ignored while the folder holds audio again.
+pub(crate) const REMOVED_MARKER: &str = ".audio-removed.json";
+
+/// Its presence exempts the folder's audio from the retention clean-up.
+pub(crate) const KEEP_MARKER: &str = ".keep-audio";
+
+/// Who removed a meeting's audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RemovalCause {
+    /// The user removed it from the meeting page or the Storage tab.
+    Manual,
+    /// The retention clean-up removed it for its age.
+    Retention,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RemovedNote {
+    cause: RemovalCause,
+    removed_at: String,
+}
+
+pub(crate) fn note_removed(folder: &Path, cause: RemovalCause) {
+    let note = RemovedNote { cause, removed_at: chrono::Utc::now().to_rfc3339() };
+    let written = serde_json::to_vec(&note)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| std::fs::write(folder.join(REMOVED_MARKER), bytes));
+    if let Err(e) = written {
+        log::warn!("[recordings] could not note the audio removal in {}: {:?}", folder.display(), e.kind());
+    }
+}
+
+fn removal_cause(folder: &Path) -> Option<RemovalCause> {
+    let bytes = std::fs::read(folder.join(REMOVED_MARKER)).ok()?;
+    serde_json::from_slice::<RemovedNote>(&bytes).ok().map(|note| note.cause)
+}
+
+pub(crate) fn is_kept(folder: &Path) -> bool {
+    std::fs::symlink_metadata(folder.join(KEEP_MARKER)).is_ok()
+}
+
+pub(crate) fn set_kept(folder: &Path, keep: bool) -> std::io::Result<()> {
+    let marker = folder.join(KEEP_MARKER);
+    if keep {
+        return std::fs::write(marker, b"");
+    }
+    match std::fs::remove_file(marker) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
 
 /// Retranscription's preferred names, in the order it has always tried them.
 const PRIMARY_NAMES: &[&str] = &[
@@ -35,6 +90,7 @@ struct AudioFile {
     path: PathBuf,
     in_checkpoints: bool,
     len: u64,
+    modified: Option<SystemTime>,
     online_only: bool,
 }
 
@@ -64,6 +120,8 @@ pub(crate) enum Scan {
     /// Lists nothing and is a cloud placeholder (`storage::online_only_hint`).
     OnlineOnlyFolder,
     Empty,
+    /// No audio, and a note saying who removed it.
+    Removed(RemovalCause),
     Found(AudioFiles),
 }
 
@@ -94,9 +152,11 @@ fn regular_files(dir: &Path) -> std::io::Result<Vec<(PathBuf, FileType)>> {
 }
 
 fn audio_file(path: PathBuf, in_checkpoints: bool) -> AudioFile {
-    let len = std::fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let meta = std::fs::symlink_metadata(&path).ok();
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let modified = meta.and_then(|m| m.modified().ok());
     let online_only = crate::storage::is_online_only_file(&path);
-    AudioFile { path, in_checkpoints, len, online_only }
+    AudioFile { path, in_checkpoints, len, modified, online_only }
 }
 
 impl AudioFiles {
@@ -124,6 +184,9 @@ impl AudioFiles {
         }
 
         if files.is_empty() {
+            if let Some(cause) = removal_cause(folder) {
+                return Ok(Scan::Removed(cause));
+            }
             if crate::storage::online_only_hint(folder).is_some() {
                 return Ok(Scan::OnlineOnlyFolder);
             }
@@ -156,6 +219,15 @@ impl AudioFiles {
     /// Bytes these files occupy on this computer. A cloud placeholder counts 0.
     pub(crate) fn local_bytes(&self) -> u64 {
         self.files.iter().filter(|f| !f.online_only).map(|f| f.len).sum()
+    }
+
+    pub(crate) fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// When the newest audio file was last written. `None` when no file says.
+    pub(crate) fn newest_change(&self) -> Option<SystemTime> {
+        self.files.iter().filter_map(|f| f.modified).max()
     }
 
     pub(crate) fn all_online_only(&self) -> bool {
