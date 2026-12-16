@@ -1,4 +1,4 @@
-use super::audio_files::{AudioFiles, Deleted, Scan};
+use super::audio_files::{note_removed, AudioFiles, Deleted, RemovalCause, Scan};
 use super::folder::{FolderIndex, FolderKey};
 use crate::database::models::DateTimeUtc;
 use serde::ser::SerializeStruct;
@@ -77,6 +77,8 @@ pub enum AbsentReason {
     FolderMissing,
     NoAudioFiles,
     OnlineOnly,
+    RemovedByUser,
+    RemovedByRetention,
 }
 
 impl AbsentReason {
@@ -86,6 +88,8 @@ impl AbsentReason {
             AbsentReason::FolderMissing => "folder_missing",
             AbsentReason::NoAudioFiles => "no_audio_files",
             AbsentReason::OnlineOnly => "online_only",
+            AbsentReason::RemovedByUser => "removed_by_user",
+            AbsentReason::RemovedByRetention => "removed_by_retention",
         }
     }
 
@@ -98,6 +102,12 @@ impl AbsentReason {
             AbsentReason::NoAudioFiles => "This meeting has no audio on this computer, so it cannot be enhanced.",
             AbsentReason::OnlineOnly => {
                 "The recording folder is online-only in OneDrive. Make it available on this computer to enhance this meeting."
+            }
+            AbsentReason::RemovedByUser => {
+                "This meeting's audio was removed to free space. The transcript and summary are kept, but it can no longer be enhanced."
+            }
+            AbsentReason::RemovedByRetention => {
+                "This meeting's audio was removed by the automatic clean-up of old audio (Settings, Storage). The transcript and summary are kept, but it can no longer be enhanced."
             }
         }
     }
@@ -181,8 +191,18 @@ impl Removable {
         self.0.local_bytes()
     }
 
-    pub(super) fn delete(self) -> Deleted {
-        self.0.delete_all()
+    pub(crate) fn newest_change(&self) -> Option<SystemTime> {
+        self.0.newest_change()
+    }
+
+    /// Deletes the audio and leaves a note in the folder saying who did.
+    pub(super) fn delete(self, cause: RemovalCause) -> Deleted {
+        let folder = self.0.folder().to_path_buf();
+        let deleted = self.0.delete_all();
+        if deleted.failed.is_empty() {
+            note_removed(&folder, cause);
+        }
+        deleted
     }
 }
 
@@ -208,6 +228,8 @@ pub(crate) fn judge(
         Scan::FolderMissing => return Verdict::Absent(AbsentReason::FolderMissing),
         Scan::OnlineOnlyFolder => return Verdict::Absent(AbsentReason::OnlineOnly),
         Scan::Empty => return Verdict::Absent(AbsentReason::NoAudioFiles),
+        Scan::Removed(RemovalCause::Manual) => return Verdict::Absent(AbsentReason::RemovedByUser),
+        Scan::Removed(RemovalCause::Retention) => return Verdict::Absent(AbsentReason::RemovedByRetention),
         Scan::Found(files) => files,
     };
 

@@ -29,6 +29,7 @@ import { ImportAudioDialog, ImportDropOverlay } from '@/components/ImportAudio'
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
 import { BackgroundJobToastProvider } from '@/components/shared/BackgroundJobToast'
+import { AudioRetentionPrompt } from '@/components/Storage/AudioRetentionPrompt'
 
 
 const sourceSans3 = Source_Sans_3({
@@ -285,6 +286,7 @@ export default function RootLayout({
               </ConfigProvider>
             </TranscriptProvider>
           </RecordingStateProvider>
+          <AudioRetentionPrompt />
         </AnalyticsProvider>
 
         {/* Single notification corner for the whole app. Individual toasts

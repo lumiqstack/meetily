@@ -717,6 +717,9 @@ pub fn run() {
             // Clear import work dirs a crashed/killed previous process left behind.
             audio::import::sweep_orphaned_work_dirs();
 
+            // Remove the audio of old meetings, now and every few hours.
+            recordings::retention::spawn_job(_app.handle().clone());
+
             // Initialize system tray
             if let Err(e) = tray::create_tray(_app.handle()) {
                 log::error!("Failed to create system tray: {}", e);
@@ -957,6 +960,11 @@ pub fn run() {
             recordings::recordings_survey,
             recordings::recordings_audio_status,
             recordings::recordings_purge,
+            recordings::recordings_keep_audio,
+            recordings::recordings_set_keep_audio,
+            recordings::retention::audio_retention_get,
+            recordings::retention::audio_retention_set,
+            recordings::retention::audio_retention_apply,
             console_utils::show_console,
             console_utils::hide_console,
             console_utils::toggle_console,

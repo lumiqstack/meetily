@@ -4,11 +4,12 @@
 mod audio_files;
 mod folder;
 mod orphans;
+pub mod retention;
 mod verdict;
 
 use crate::database::repositories::meeting::MeetingsRepository;
 use crate::state::AppState;
-use audio_files::{AudioFiles, FolderShape, Scan};
+use audio_files::{AudioFiles, FolderShape, RemovalCause, Scan};
 use folder::{remove_meeting_folder, FolderIndex, FolderRemoval};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -65,6 +66,8 @@ pub struct MeetingAudio {
     pub title: String,
     pub created_at: String,
     pub audio: AudioStatus,
+    /// Exempt from the retention clean-up.
+    pub kept: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -226,6 +229,7 @@ fn survey_blocking(facts: Vec<Facts>, index: FolderIndex, activity: Activity, no
             on_disk.push((PathBuf::from(folder), status.bytes()));
         }
         meetings.push(MeetingAudio {
+            kept: facts.folder().is_some_and(|folder| audio_files::is_kept(Path::new(folder))),
             created_at: facts.created_at.0.to_rfc3339(),
             meeting_id: facts.meeting_id,
             title: facts.title,
@@ -294,7 +298,7 @@ enum MeetingOutcome {
     Failed { freed_bytes: u64, files: Vec<String> },
 }
 
-fn purge_meeting(facts: &Facts, activity: &Activity, index: &FolderIndex) -> MeetingOutcome {
+fn purge_meeting(facts: &Facts, activity: &Activity, index: &FolderIndex, cause: RemovalCause) -> MeetingOutcome {
     let scan = match scan_of(facts) {
         Ok(scan) => scan,
         Err(e) => return MeetingOutcome::Failed { freed_bytes: 0, files: vec![format!("{:?}", e.kind())] },
@@ -304,7 +308,7 @@ fn purge_meeting(facts: &Facts, activity: &Activity, index: &FolderIndex) -> Mee
         Verdict::Absent(_) => MeetingOutcome::Purged(0),
         Verdict::Held { reason, .. } => MeetingOutcome::Skipped(reason),
         Verdict::Removable(removable) => {
-            let deleted = removable.delete();
+            let deleted = removable.delete(cause);
             if deleted.failed.is_empty() {
                 MeetingOutcome::Purged(deleted.freed_bytes)
             } else {
@@ -326,6 +330,16 @@ async fn purge_at(
     roots: Vec<PathBuf>,
     request: PurgeRequest,
     now: SystemTime,
+) -> anyhow::Result<PurgeReport> {
+    purge_because(pool, roots, request, now, RemovalCause::Manual).await
+}
+
+async fn purge_because(
+    pool: &SqlitePool,
+    roots: Vec<PathBuf>,
+    request: PurgeRequest,
+    now: SystemTime,
+    cause: RemovalCause,
 ) -> anyhow::Result<PurgeReport> {
     let _serial = PURGE_LOCK.lock().await;
     let mut report = PurgeReport::default();
@@ -361,7 +375,7 @@ async fn purge_at(
         let index = Arc::clone(&index);
         let outcome = tokio::task::spawn_blocking(move || {
             let _reservation = reservation;
-            purge_meeting(&facts, &activity, &index)
+            purge_meeting(&facts, &activity, &index, cause)
         })
         .await?;
         match outcome {
@@ -494,6 +508,41 @@ async fn configured_roots<R: Runtime>(app: &AppHandle<R>) -> Vec<PathBuf> {
         .ok()
         .map(|p| p.save_folder);
     orphans::configured_roots(save_folder.as_deref())
+}
+
+async fn meeting_folder(pool: &SqlitePool, meeting_id: &str) -> Result<PathBuf, String> {
+    let facts = MeetingsRepository::audio_facts(pool, Some(meeting_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .next()
+        .ok_or("Meeting not found")?;
+    let folder = facts.folder().ok_or("This meeting has no recording folder.")?;
+    Ok(PathBuf::from(folder))
+}
+
+/// Whether the meeting's audio is exempt from the retention clean-up.
+#[tauri::command]
+pub async fn recordings_keep_audio(state: tauri::State<'_, AppState>, meeting_id: String) -> Result<bool, String> {
+    let folder = meeting_folder(state.db_manager.pool(), &meeting_id).await?;
+    Ok(audio_files::is_kept(&folder))
+}
+
+#[tauri::command]
+pub async fn recordings_set_keep_audio<R: Runtime>(
+    app: AppHandle<R>,
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+    keep: bool,
+) -> Result<(), String> {
+    let folder = meeting_folder(state.db_manager.pool(), &meeting_id).await?;
+    audio_files::set_kept(&folder, keep).map_err(|e| {
+        log::warn!("[recordings] could not set keep-audio={} on meeting {}: {:?}", keep, meeting_id, e.kind());
+        "The recording folder could not be changed. It may be missing or read-only.".to_string()
+    })?;
+    log::info!("[recordings] meeting {} keep-audio set to {}", meeting_id, keep);
+    crate::api::emit_meetings_changed(&app, &meeting_id);
+    Ok(())
 }
 
 pub(crate) async fn delete_meeting_command<R: Runtime>(
