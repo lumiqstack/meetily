@@ -651,6 +651,42 @@ mod tests {
         assert_eq!(again.freed_bytes, 0);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn meetings_are_inside_under_the_real_path_and_through_a_link() {
+        let pool = test_pool().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let link = tmp.path().join("link");
+        let (by_real, _) = recorded(&real, "Stored by real path");
+        let (by_link, _) = recorded(&real, "Stored through the link");
+        let (outside, _) = recorded(&tmp.path().join("elsewhere"), "Outside");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::os::unix::fs::symlink(&outside, real.join("Leads out")).unwrap();
+
+        let now = a_month_from_today();
+        let old = now - days(45);
+        let cutoff = AudioRetentionPrefs::default().cutoff(now).unwrap();
+        let through_link = link.join(by_link.file_name().unwrap());
+        let leads_out = link.join("Leads out");
+        for (id, folder) in [("real", &by_real), ("link", &through_link), ("leads-out", &leads_out)] {
+            insert(&pool, Meeting { id, created_at: old, folder: Some(folder), transcribed: true }).await;
+        }
+
+        for root in [&real, &link] {
+            let found = candidates(&pool, &scope_of(root), cutoff, now).await.unwrap();
+            let mut ids: Vec<_> = found.iter().map(|c| c.meeting_id.as_str()).collect();
+            ids.sort();
+            assert_eq!(ids, ["link", "real"], "recordings folder given as {}", root.display());
+        }
+
+        let report = clean_up(&pool, scope_of(&link), cutoff, now).await.unwrap();
+        assert_eq!(report.purged_meetings.len(), 2);
+        assert!(!by_real.join("audio.mp4").exists());
+        assert!(!by_link.join("audio.mp4").exists());
+        assert!(outside.join("audio.mp4").exists(), "a link out of the recordings folder is not inside it");
+    }
+
     #[tokio::test]
     async fn a_longer_period_keeps_what_a_shorter_one_removes() {
         let pool = test_pool().await;
