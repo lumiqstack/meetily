@@ -19,10 +19,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tauri::webview::Cookie;
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use url::Url;
 
 const AUTH_WINDOW_LABEL: &str = "meetily-sp-auth";
+/// Label prefix of the windows that Teams pages open from the auth window.
+const POPUP_LABEL_PREFIX: &str = "meetily-sp-auth-popup-";
 
 /// All auth flows share one webview window label, and every flow starts by
 /// closing any window that label still points at. Two concurrent flows (e.g. a
@@ -368,11 +370,13 @@ fn build_auth_window<R: Runtime>(
             .visible(false);
     if defer_navigation {
         let app_for_popup = app.clone();
-        builder = builder.on_new_window(move |target, _| {
-            let scheme = target.scheme();
-            if scheme.eq_ignore_ascii_case("msteams") || scheme.eq_ignore_ascii_case("ms-teams") {
+        builder = builder.on_new_window(move |target, features| {
+            if is_teams_app_link(&target) {
                 return NewWindowResponse::Deny;
             }
+            let Some(window) = app_for_popup.get_webview_window(AUTH_WINDOW_LABEL) else {
+                return NewWindowResponse::Deny;
+            };
             let host = target.host_str().unwrap_or("").to_ascii_lowercase();
             if matches!(
                 host.as_str(),
@@ -381,15 +385,84 @@ fn build_auth_window<R: Runtime>(
                     | "teams.microsoft.com.mcas.ms"
                     | "teams.cloud.microsoft.mcas.ms"
             ) {
-                if let Some(window) = app_for_popup.get_webview_window(AUTH_WINDOW_LABEL) {
-                    let _ = window.navigate(target);
-                }
+                let _ = window.navigate(target);
                 return NewWindowResponse::Deny;
             }
-            NewWindowResponse::Allow
+            // `Allow` would have WebView2 open a window that Meetily has no
+            // handle on and so could never close.
+            let popup = popup_builder(&app_for_popup, &target)
+                .window_features(features)
+                .build();
+            match popup {
+                Ok(window) => {
+                    info!("Teams opened a window on {}", popup_host(&target));
+                    NewWindowResponse::Create { window }
+                }
+                Err(error) => {
+                    warn!("Could not open a window for {}: {error}", popup_host(&target));
+                    NewWindowResponse::Deny
+                }
+            }
         });
     }
-    builder.build()
+    let window = builder.build()?;
+    if defer_navigation {
+        let app = app.clone();
+        window.on_window_event(move |event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                close_popups(&app);
+            }
+        });
+    }
+    Ok(window)
+}
+
+/// A link that would open the Teams desktop app.
+fn is_teams_app_link(url: &Url) -> bool {
+    matches!(url.scheme(), "msteams" | "ms-teams")
+}
+
+/// The host a popup was opened on, for its title and the log: never the path
+/// or query, which can carry sign-in tokens.
+fn popup_host(target: &Url) -> &str {
+    target.host_str().unwrap_or("a blank page")
+}
+
+/// A window for a page that Teams opens, such as a sign-in prompt. It loads
+/// `target` itself once WebView2 hands it over, so it starts blank.
+fn popup_builder<'a, R: Runtime>(
+    app: &'a AppHandle<R>,
+    target: &Url,
+) -> WebviewWindowBuilder<'a, R, AppHandle<R>> {
+    let label = format!("{POPUP_LABEL_PREFIX}{}", uuid::Uuid::new_v4());
+    let blank = Url::parse("about:blank").expect("about:blank is a valid URL");
+    WebviewWindowBuilder::new(app, label, WebviewUrl::External(blank))
+        .title(format!("{} — Meetily", popup_host(target)))
+        .inner_size(1024.0, 768.0)
+        .on_navigation(|url| !is_teams_app_link(url))
+}
+
+/// The open windows that Teams pages opened from the auth window.
+fn popups<R: Runtime>(app: &AppHandle<R>) -> Vec<tauri::WebviewWindow<R>> {
+    app.webview_windows()
+        .into_iter()
+        .filter_map(|(label, window)| label.starts_with(POPUP_LABEL_PREFIX).then_some(window))
+        .collect()
+}
+
+/// Close the windows that Teams pages opened from the auth window.
+/// `destroy()` because a page whose process died ignores `close()`.
+pub(crate) fn close_popups<R: Runtime>(app: &AppHandle<R>) {
+    let popups = popups(app);
+    if popups.is_empty() {
+        return;
+    }
+    info!("Closing {} window(s) that Teams opened", popups.len());
+    for window in popups {
+        if let Err(error) = window.destroy() {
+            warn!("Could not close a window that Teams opened: {error}");
+        }
+    }
 }
 
 /// Build a yt-dlp cookie file from cookies already harvested by a
@@ -617,5 +690,47 @@ pub fn sweep_stale_cookie_files<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {
                 Err(e) => log::warn!("Failed to remove stale cookie file {name}: {e}"),
             }
         }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_windows_teams_opened_count_as_popups() {
+        let app = crate::tauri_test::mock_app();
+        let app = app.handle();
+        let teams = Url::parse("https://teams.cloud.microsoft/v2/").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        WebviewWindowBuilder::new(app, "main", WebviewUrl::default()).build().unwrap();
+        build_auth_window(app, &teams, dir.path(), true).unwrap();
+        assert!(popups(app).is_empty());
+
+        let mut opened: Vec<String> = ["https://login.microsoftonline.com/common", "about:blank"]
+            .into_iter()
+            .map(|target| popup_builder(app, &Url::parse(target).unwrap()).build().unwrap().label().to_owned())
+            .collect();
+        let mut found: Vec<String> = popups(app).iter().map(|window| window.label().to_owned()).collect();
+        opened.sort();
+        found.sort();
+        assert_eq!(found, opened);
+    }
+
+    #[test]
+    fn only_teams_app_links_are_kept_from_loading() {
+        for link in ["msteams:/l/meetingrecap", "MS-Teams://x"] {
+            assert!(is_teams_app_link(&Url::parse(link).unwrap()), "{link}");
+        }
+        for link in ["https://login.microsoftonline.com/", "about:blank"] {
+            assert!(!is_teams_app_link(&Url::parse(link).unwrap()), "{link}");
+        }
+    }
+
+    #[test]
+    fn a_popup_is_named_by_host_without_its_tokens() {
+        let target = Url::parse("https://login.microsoftonline.com/common?code=secret").unwrap();
+        assert_eq!(popup_host(&target), "login.microsoftonline.com");
+        assert_eq!(popup_host(&Url::parse("about:blank").unwrap()), "a blank page");
     }
 }
