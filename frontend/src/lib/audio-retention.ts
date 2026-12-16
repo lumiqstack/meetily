@@ -71,7 +71,7 @@ export function retentionStatusText(state: RetentionState): string {
       : `Off. Audio stays until you remove it. Turning this on would remove ${amount}.`;
   }
   if (preview.meetings === 0) return `No audio is older than ${period} right now.`;
-  if (!prefs.confirmed) return `Nothing has been removed yet. Waiting for your approval to remove ${amount}.`;
+  if (!prefs.confirmed) return `Waiting for your approval to remove ${amount}.`;
   return `At the next clean-up, within a few hours, ${amount} will be removed.`;
 }
 

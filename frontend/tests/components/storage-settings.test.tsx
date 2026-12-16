@@ -163,7 +163,7 @@ describe('Storage settings', () => {
   test('old audio waits for approval, and approving removes it', async () => {
     const r = await render();
     expect(statusLine(r)).toBe(
-      'Nothing has been removed yet. Waiting for your approval to remove the audio of 2 meetings (48.0 MB).',
+      'Waiting for your approval to remove the audio of 2 meetings (48.0 MB).',
     );
     expect(calls.some((c) => c.command === 'audio_retention_apply')).toBe(false);
 

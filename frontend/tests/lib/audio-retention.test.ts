@@ -29,7 +29,7 @@ describe('audio retention wording', () => {
 
   test('the status line never claims a removal that has not been approved', () => {
     expect(retentionStatusText(state({}, 3))).toBe(
-      'Nothing has been removed yet. Waiting for your approval to remove the audio of 3 meetings (3.0 GB).',
+      'Waiting for your approval to remove the audio of 3 meetings (3.0 GB).',
     );
     expect(retentionStatusText(state({ confirmed: true }, 1))).toBe(
       'At the next clean-up, within a few hours, the audio of 1 meeting (1.0 GB) will be removed.',
