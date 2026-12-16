@@ -716,7 +716,12 @@ pub(crate) mod windows {
                 self.opened_any = true;
             }
             match result {
-                Ok(Some(recap)) => Ok(recap),
+                Ok(Some(recap)) => {
+                    // A recap that was read needs nothing from them, and a
+                    // long sync would pile them up over the user's screen.
+                    super::super::sharepoint::close_popups(self.window.app_handle());
+                    Ok(recap)
+                }
                 Ok(None) => {
                     match sighting.opened_after() {
                         Some(after) => log::info!(

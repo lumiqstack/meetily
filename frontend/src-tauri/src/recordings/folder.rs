@@ -3,14 +3,21 @@ use sqlx::SqlitePool;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-/// A folder path normalized for comparison: separators, a trailing separator,
-/// the `\\?\` prefix, and case on Windows, where filesystems ignore it.
+/// A folder path normalized for comparison: links in it followed, separators,
+/// a trailing separator, the `\\?\` prefix, and case on Windows, where
+/// filesystems ignore it.
+///
+/// Links are followed because one folder can be stored under two spellings:
+/// through a junction (`C:\...\com.meetily.ai\recordings`) and by its real
+/// place (`D:\Meetily\recordings`). Compared by spelling, every meeting saved
+/// under one would look like a leftover folder under the other.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FolderKey(Vec<String>);
 
 impl FolderKey {
     pub(crate) fn of(path: impl AsRef<Path>) -> Self {
-        let raw = path.as_ref().to_string_lossy();
+        let path = crate::storage::resolved(path.as_ref());
+        let raw = path.to_string_lossy();
         let path = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
         Self(
             Path::new(path)

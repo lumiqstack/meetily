@@ -2547,7 +2547,8 @@ mod tests {
         let data = tempfile::tempdir().unwrap().keep();
         let _ = crate::storage::DATA_ROOT.set(data);
         assert!(
-            crate::storage::default_recordings_dir().starts_with(std::env::temp_dir()),
+            crate::storage::default_recordings_dir()
+                .starts_with(crate::storage::resolved(&std::env::temp_dir())),
             "recordings dir is not sandboxed; this test cannot run safely"
         );
 

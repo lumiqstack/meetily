@@ -331,7 +331,7 @@ pub fn webview2_dir() -> PathBuf {
 /// [`is_cloud_synced`].
 pub fn default_recordings_dir() -> PathBuf {
     if is_relocated() {
-        return subdir("recordings");
+        return resolved(&subdir("recordings"));
     }
     let historical = historical_recordings_dir();
     if is_cloud_synced(&historical) {
@@ -339,9 +339,47 @@ pub fn default_recordings_dir() -> PathBuf {
         // after which the recording folders list nothing until it refills
         // them. Recordings go under the data root instead; a user who wants
         // them in the cloud can still set `save_folder`.
-        return subdir("recordings");
+        return resolved(&subdir("recordings"));
     }
     historical
+}
+
+/// `path` with links in its existing part followed, so a folder reached
+/// through a junction or symlink is named by where it really is. An app data
+/// folder that is a junction to another drive would otherwise show, and store,
+/// a system-drive path for recordings that live on the other drive.
+///
+/// The part of `path` that does not exist yet is kept as written.
+pub fn resolved(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            let mut out = without_verbatim_prefix(real);
+            out.extend(rest.iter().rev());
+            return out;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Windows' canonical form is `\\?\D:\x`; the app shows and stores `D:\x`.
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let plain = {
+        let raw = path.to_string_lossy();
+        match (raw.strip_prefix(r"\\?\UNC\"), raw.strip_prefix(r"\\?\")) {
+            (Some(unc), _) => Some(PathBuf::from(format!(r"\\{unc}"))),
+            (None, Some(local)) => Some(PathBuf::from(local)),
+            (None, None) => None,
+        }
+    };
+    plain.unwrap_or(path)
 }
 
 /// Whether `path` is inside a folder a cloud sync client manages (OneDrive).
@@ -442,6 +480,16 @@ pub fn is_online_only_file(_path: &Path) -> bool {
 /// Where recordings lived before the data root existed: the platform's
 /// Music/Movies folder. Also used by the migration to find data to move.
 pub fn historical_recordings_dir() -> PathBuf {
+    // The move code falls back to this folder and empties it. A test run must
+    // never reach the real one: it holds the user's meetings.
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("meetily-test-no-recordings-{}", std::process::id()));
+
+    #[cfg(not(test))]
+    platform_recordings_dir()
+}
+
+fn platform_recordings_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     let base = dirs::audio_dir().or_else(dirs::document_dir);
 
@@ -717,6 +765,56 @@ mod tests {
         assert!(!under_any_root(Path::new("/Users/me/OneDriveX/Music"), &roots));
         assert!(!under_any_root(Path::new("/Users/me/Music"), &roots));
         assert!(!under_any_root(Path::new("/Users/me/Music"), &[]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_follows_a_link_and_keeps_the_part_that_does_not_exist() {
+        let tmp = tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let link = tmp.path().join("link");
+        std::fs::create_dir_all(real.join("recordings")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real = std::fs::canonicalize(&real).unwrap();
+
+        assert_eq!(resolved(&link.join("recordings")), real.join("recordings"));
+        assert_eq!(
+            resolved(&link.join("recordings/new meeting/audio.mp4")),
+            real.join("recordings/new meeting/audio.mp4")
+        );
+    }
+
+    /// The laptop case: `%APPDATA%\com.meetily.ai` is a junction to another drive.
+    #[cfg(windows)]
+    #[test]
+    fn resolved_follows_a_junction_and_drops_the_verbatim_prefix() {
+        let tmp = tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let link = tmp.path().join("link");
+        std::fs::create_dir_all(real.join("recordings")).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink failed: {made:?}");
+
+        let through_link = resolved(&link.join("recordings"));
+        assert!(!through_link.to_string_lossy().starts_with(r"\\?\"));
+        assert!(same_dir(&through_link, &real.join("recordings")));
+        assert_eq!(lexical_key(&through_link), lexical_key(&resolved(&real.join("recordings"))));
+    }
+
+    #[test]
+    fn resolved_leaves_a_path_with_nothing_existing_alone() {
+        assert_eq!(resolved(Path::new("relative/nowhere")), Path::new("relative/nowhere"));
+    }
+
+    #[test]
+    fn tests_never_see_the_real_recordings_folder() {
+        assert_ne!(historical_recordings_dir(), platform_recordings_dir());
+        assert!(historical_recordings_dir().starts_with(std::env::temp_dir()));
     }
 
     #[test]
