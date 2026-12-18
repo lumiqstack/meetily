@@ -111,6 +111,19 @@ jobs:
           Write-Host "core.autocrlf: $(git config --get core.autocrlf)"
           exit 0
 
+      - name: Build the Rust library tests
+        run: cargo test --locked -p meetily --lib --no-run
+
+      # build.rs has already fetched FFmpeg. Put it beside the test executable,
+      # where the app looks first; otherwise the first test that needs it
+      # downloads another copy, and a failed download fails the recording tests.
+      - name: Stage FFmpeg for the tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item 'frontend/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe' 'target/debug/deps/ffmpeg.exe' -Force
+          & 'target/debug/deps/ffmpeg.exe' -version | Select-Object -First 1
+
       - name: Rust library tests
         # One thread: a native crash then names the test that caused it.
         # The skipped test needs an audio output device, which hosted runners lack.
