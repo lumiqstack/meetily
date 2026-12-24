@@ -600,12 +600,7 @@ pub(crate) mod windows {
     /// with the desktop app hand-off blocked before any Teams page loads.
     /// Callers hold `AUTH_FLOW_LOCK` for as long as it is open.
     pub(crate) async fn open_window<R: Runtime>(app: &AppHandle<R>, url: &Url) -> Result<WebviewWindow<R>> {
-        let data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|e| anyhow!("Could not resolve app data directory: {e}"))?
-            .join("sp-webview");
-        std::fs::create_dir_all(&data_dir)?;
+        let data_dir = crate::storage::webview_dir();
         let window =
             super::super::sharepoint::create_auth_window_deferred(app, url, &data_dir).await?;
         if let Err(error) = block_desktop_handoff(&window).await {
@@ -656,7 +651,7 @@ pub(crate) mod windows {
         /// Whether a recap has opened in this window yet.
         opened_any: bool,
         /// Held while the window is open: every Teams and SharePoint flow
-        /// uses its profile and window label.
+        /// uses its profile.
         _auth_flow: tokio::sync::MutexGuard<'static, ()>,
     }
 

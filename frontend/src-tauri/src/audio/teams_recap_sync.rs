@@ -674,9 +674,10 @@ pub async fn teams_recap_list_debug_command<R: Runtime>(
     };
     let state = load_state(&app);
     let since = scan_window_start(&state, Utc::now());
-    let listing = super::teams_recap_list::list_recaps(&app, since, true)
-        .await
-        .map_err(|e| e.to_string())?;
+    let listing = super::teams_recap_list::list_recaps(&app, since, true).await.map_err(|e| {
+        warn!("[recap-sync] list check failed: {e:#}");
+        e.to_string()
+    })?;
     record_listing(&app, &LastListing::from_listing(Utc::now(), since, &listing));
     let probe_file = app
         .path()

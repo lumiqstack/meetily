@@ -22,12 +22,16 @@ use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use url::Url;
 
-const AUTH_WINDOW_LABEL: &str = "meetily-sp-auth";
+/// Label prefix of the auth windows. Each window gets a label of its own: when
+/// WebView2 cannot create a window, Tauri keeps its label taken until the app
+/// exits, and closing a window that does not exist does not free it. With one
+/// fixed label, every later flow then failed (observed 2026-11-20).
+const WINDOW_LABEL_PREFIX: &str = "meetily-sp-auth-window-";
 /// Label prefix of the windows that Teams pages open from the auth window.
 const POPUP_LABEL_PREFIX: &str = "meetily-sp-auth-popup-";
 
-/// All auth flows share one webview window label, and every flow starts by
-/// closing any window that label still points at. Two concurrent flows (e.g. a
+/// All auth flows share one webview profile, and every flow starts by closing
+/// the auth windows an earlier one left open. Two concurrent flows (e.g. a
 /// background sync scan racing a user-initiated URL import) therefore destroy
 /// each other's window mid-poll, which surfaces as a `cookies_for_url` panic
 /// (`RecvError`: the webview died while servicing the cookie read). Serialize
@@ -44,6 +48,11 @@ pub(crate) static AUTH_FLOW_LOCK: once_cell::sync::Lazy<tokio::sync::Mutex<()>> 
 /// sign-in redirects.
 const AUTH_COOKIE_NAMES: &[&str] = &["fedauth", "edgeaccesscookie"];
 
+/// How long the auth window may take to open. It usually takes about a second,
+/// but with a limit of 10 s some list checks failed (reported 2026-12-17).
+const OPEN_TIMEOUT: Duration = Duration::from_secs(45);
+const OPEN_TRIES: usize = 3;
+const OPEN_RETRY_PAUSE: Duration = Duration::from_secs(1);
 /// How long to wait for a silent (already-signed-in) session before showing
 /// the login window.
 ///
@@ -295,14 +304,12 @@ pub async fn ensure_auth_cookies_mode<R: Runtime, F: Fn(&str)>(
     }
 }
 
-/// Create the hidden auth webview, evicting any leftover window first.
+/// Open the hidden auth webview, closing any window an earlier flow left open.
 ///
-/// Eviction uses `destroy()`, not `close()`: a webview whose browser process
-/// already died (e.g. after a cookie-read panic) ignores the polite close and
-/// squats on the label forever, making every subsequent auth flow fail with
-/// "Failed to open the SharePoint sign-in window" until the app restarts
-/// (observed 2026-07-28). Creation is retried once after a longer settle for
-/// the same reason.
+/// The window it returns exists, which `build()` alone does not promise: that
+/// only queues the window for the main thread. When WebView2 then fails, Tauri
+/// logs the error and the caller holds a window that is not there, whose pages
+/// never load and whose cookie reads panic (observed 2026-07-28).
 pub(crate) async fn create_auth_window<R: Runtime>(
     app: &AppHandle<R>,
     url: &Url,
@@ -328,21 +335,63 @@ async fn create_auth_window_impl<R: Runtime>(
     data_dir: &std::path::Path,
     defer_navigation: bool,
 ) -> Result<tauri::WebviewWindow<R>> {
-    if let Some(existing) = app.get_webview_window(AUTH_WINDOW_LABEL) {
-        let _ = existing.destroy();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    match build_auth_window(app, url, data_dir, defer_navigation) {
-        Ok(w) => Ok(w),
-        Err(first) => {
-            warn!("Auth window creation failed ({first}); destroying leftovers and retrying once");
-            if let Some(existing) = app.get_webview_window(AUTH_WINDOW_LABEL) {
-                let _ = existing.destroy();
-            }
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            build_auth_window(app, url, data_dir, defer_navigation)
-                .context("Failed to open the SharePoint sign-in window")
+    retry_open(|| async move {
+        let started = tokio::time::Instant::now();
+        close_popups(app);
+        for leftover in labelled(app, WINDOW_LABEL_PREFIX) {
+            let _ = leftover.destroy();
         }
+        super::webview_profile::release(data_dir).await;
+        let released = started.elapsed();
+        let window = build_auth_window(app, url, data_dir, defer_navigation)?;
+        if let Err(error) = wait_until_open(&window).await {
+            // WebView2 may still create it after the timeout.
+            let _ = window.destroy();
+            return Err(error);
+        }
+        info!(
+            "Sign-in window open after {} ms, {} ms of it waiting for the last browser to exit",
+            started.elapsed().as_millis(),
+            released.as_millis()
+        );
+        Ok(window)
+    })
+    .await
+}
+
+/// Run `open` until it succeeds, at most [`OPEN_TRIES`] times.
+async fn retry_open<T, F>(mut open: impl FnMut() -> F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    let mut tries = 1;
+    loop {
+        let error = match open().await {
+            Ok(opened) => return Ok(opened),
+            Err(error) => error,
+        };
+        warn!("The sign-in window did not open (try {tries} of {OPEN_TRIES}): {error:#}");
+        if tries == OPEN_TRIES {
+            return Err(anyhow!(
+                "Meetily could not open its sign-in window. Quit Meetily (tray icon, Quit), start it again, then retry. ({error:#})"
+            ));
+        }
+        tries += 1;
+        tokio::time::sleep(OPEN_RETRY_PAUSE).await;
+    }
+}
+
+/// Wait until the main thread has created `window`.
+async fn wait_until_open<R: Runtime>(window: &tauri::WebviewWindow<R>) -> Result<()> {
+    let window = window.clone();
+    // The main thread answers this after creating the window, and refuses it
+    // when there is no window. The call blocks until then.
+    let answer = tokio::task::spawn_blocking(move || window.is_visible());
+    match tokio::time::timeout(OPEN_TIMEOUT, answer).await {
+        Ok(Ok(Ok(_))) => Ok(()),
+        Ok(Ok(Err(error))) => Err(anyhow!("the window was not created: {error}")),
+        Ok(Err(error)) => Err(anyhow!("could not check the window: {error}")),
+        Err(_) => Err(anyhow!("no window after {} s", OPEN_TIMEOUT.as_secs())),
     }
 }
 
@@ -362,8 +411,9 @@ fn build_auth_window<R: Runtime>(
     } else {
         url.clone()
     };
+    let label = format!("{WINDOW_LABEL_PREFIX}{}", uuid::Uuid::new_v4());
     let mut builder =
-        WebviewWindowBuilder::new(app, AUTH_WINDOW_LABEL, WebviewUrl::External(initial_url))
+        WebviewWindowBuilder::new(app, &label, WebviewUrl::External(initial_url))
             .title(title)
             .inner_size(1024.0, 768.0)
             .data_directory(data_dir.to_path_buf())
@@ -374,7 +424,7 @@ fn build_auth_window<R: Runtime>(
             if is_teams_app_link(&target) {
                 return NewWindowResponse::Deny;
             }
-            let Some(window) = app_for_popup.get_webview_window(AUTH_WINDOW_LABEL) else {
+            let Some(window) = app_for_popup.get_webview_window(&label) else {
                 return NewWindowResponse::Deny;
             };
             let host = target.host_str().unwrap_or("").to_ascii_lowercase();
@@ -442,18 +492,18 @@ fn popup_builder<'a, R: Runtime>(
         .on_navigation(|url| !is_teams_app_link(url))
 }
 
-/// The open windows that Teams pages opened from the auth window.
-fn popups<R: Runtime>(app: &AppHandle<R>) -> Vec<tauri::WebviewWindow<R>> {
+/// The windows whose label starts with `prefix`.
+fn labelled<R: Runtime>(app: &AppHandle<R>, prefix: &str) -> Vec<tauri::WebviewWindow<R>> {
     app.webview_windows()
         .into_iter()
-        .filter_map(|(label, window)| label.starts_with(POPUP_LABEL_PREFIX).then_some(window))
+        .filter_map(|(label, window)| label.starts_with(prefix).then_some(window))
         .collect()
 }
 
 /// Close the windows that Teams pages opened from the auth window.
 /// `destroy()` because a page whose process died ignores `close()`.
 pub(crate) fn close_popups<R: Runtime>(app: &AppHandle<R>) {
-    let popups = popups(app);
+    let popups = labelled(app, POPUP_LABEL_PREFIX);
     if popups.is_empty() {
         return;
     }
@@ -705,16 +755,69 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         WebviewWindowBuilder::new(app, "main", WebviewUrl::default()).build().unwrap();
         build_auth_window(app, &teams, dir.path(), true).unwrap();
-        assert!(popups(app).is_empty());
+        assert!(labelled(app, POPUP_LABEL_PREFIX).is_empty());
 
         let mut opened: Vec<String> = ["https://login.microsoftonline.com/common", "about:blank"]
             .into_iter()
             .map(|target| popup_builder(app, &Url::parse(target).unwrap()).build().unwrap().label().to_owned())
             .collect();
-        let mut found: Vec<String> = popups(app).iter().map(|window| window.label().to_owned()).collect();
+        let mut found: Vec<String> = labelled(app, POPUP_LABEL_PREFIX)
+            .iter()
+            .map(|window| window.label().to_owned())
+            .collect();
         opened.sort();
         found.sort();
         assert_eq!(found, opened);
+    }
+
+    /// Tauri keeps the label of a window that WebView2 could not create until
+    /// the app exits, and `destroy()` does not free it. The mock app is the
+    /// same: without an event loop, no label is ever freed.
+    #[tokio::test]
+    async fn a_window_that_never_opened_does_not_block_the_next_one() {
+        let app = crate::tauri_test::mock_app();
+        let app = app.handle();
+        let teams = Url::parse("https://teams.cloud.microsoft/v2/").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let stuck = create_auth_window_deferred(app, &teams, dir.path())
+            .await
+            .unwrap();
+        stuck.destroy().unwrap();
+        assert!(
+            app.get_webview_window(stuck.label()).is_some(),
+            "the label must still be taken"
+        );
+
+        create_auth_window_deferred(app, &teams, dir.path())
+            .await
+            .expect("the next window opens");
+    }
+
+    #[tokio::test]
+    async fn a_window_that_fails_to_open_is_tried_again() {
+        let tries = std::cell::Cell::new(0);
+        let opened = retry_open(|| async {
+            tries.set(tries.get() + 1);
+            if tries.get() < OPEN_TRIES {
+                Err(anyhow!("resource in use"))
+            } else {
+                Ok("open")
+            }
+        })
+        .await;
+        assert_eq!((opened.unwrap(), tries.get()), ("open", OPEN_TRIES));
+    }
+
+    #[tokio::test]
+    async fn a_window_that_never_opens_ends_with_what_to_do_and_why() {
+        let error = retry_open(|| async { Err::<(), _>(anyhow!("resource in use")) })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Quit Meetily") && error.contains("resource in use"),
+            "{error}"
+        );
     }
 
     #[test]

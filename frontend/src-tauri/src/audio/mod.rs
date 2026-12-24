@@ -65,6 +65,7 @@ pub mod import;
 // Import from URL: SharePoint/Stream recording download + auth
 pub mod ytdlp;
 pub mod sharepoint;
+mod webview_profile;
 pub mod teams_recap;
 pub mod sharepoint_live_match;
 pub mod sharepoint_sync;
