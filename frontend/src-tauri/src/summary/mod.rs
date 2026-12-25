@@ -51,6 +51,7 @@ pub mod copilot_cli;
 pub mod glossary;
 pub(crate) mod language_detection;
 pub mod llm_client;
+pub mod llm_target;
 pub(crate) mod metadata;
 pub mod processor;
 pub mod service;

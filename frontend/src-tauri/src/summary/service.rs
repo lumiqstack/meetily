@@ -1,9 +1,9 @@
 use crate::database::repositories::{
     meeting::MeetingsRepository, meeting_calendar::MeetingCalendarRepository,
-    setting::SettingsRepository, summary::SummaryProcessesRepository,
+    summary::SummaryProcessesRepository,
 };
 use crate::summary::calendar_context::build_calendar_context;
-use crate::summary::llm_client::LLMProvider;
+use crate::summary::llm_target::LlmTarget;
 use crate::summary::language_detection::detect_summary_language;
 use crate::summary::metadata::read_detected_summary_language_from_metadata;
 use crate::summary::processor::{
@@ -11,15 +11,13 @@ use crate::summary::processor::{
     language_name_from_code, require_visible_markdown,
 };
 use crate::summary::templates::{self, Template};
-use crate::ollama::metadata::ModelMetadataCache;
-use crate::utils::url_origin_for_log;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 use tokio_util::sync::CancellationToken;
 use log::{error, info, warn};
@@ -27,9 +25,6 @@ use log::{error, info, warn};
 /// Stored when a summary attempt dies without reaching a terminal state.
 const SUMMARY_TASK_CRASHED: &str =
     "Summary generation stopped unexpectedly (internal error). Please try again.";
-
-static METADATA_CACHE: LazyLock<ModelMetadataCache> =
-    LazyLock::new(|| ModelMetadataCache::new(Duration::from_secs(300)));
 
 #[derive(Clone)]
 struct RegisteredCancellation {
@@ -481,159 +476,14 @@ impl SummaryService {
             meeting_id
         );
 
-        // Parse provider
-        let provider = match LLMProvider::from_str(&model_provider) {
-            Ok(p) => p,
+        let target = match LlmTarget::resolve(&pool, &model_provider, &model_name).await {
+            Ok(target) => target,
             Err(e) => {
                 Self::fail_and_cleanup(&pool, &meeting_id, started_at, &e).await;
                 return;
             }
         };
-
-        // Validate and setup api_key, Flexible for Ollama, BuiltInAI, CustomOpenAI, and CopilotCli
-        let api_key = if provider == LLMProvider::Ollama
-            || provider == LLMProvider::BuiltInAI
-            || provider == LLMProvider::CustomOpenAI
-            || provider == LLMProvider::CopilotCli
-        {
-            // These providers don't require API keys from the standard database column
-            String::new()
-        } else {
-            match SettingsRepository::get_api_key(&pool, &model_provider).await {
-                Ok(Some(key)) if !key.is_empty() => key,
-                Ok(None) | Ok(Some(_)) => {
-                    let err_msg = format!("API key not found for {}", &model_provider);
-                    Self::fail_and_cleanup(&pool, &meeting_id, started_at, &err_msg).await;
-                    return;
-                }
-                Err(e) => {
-                    let err_msg = format!("Failed to retrieve API key for {}: {}", &model_provider, e);
-                    Self::fail_and_cleanup(&pool, &meeting_id, started_at, &err_msg).await;
-                    return;
-                }
-            }
-        };
-
-        // Get Ollama endpoint if provider is Ollama
-        let ollama_endpoint = if provider == LLMProvider::Ollama {
-            match SettingsRepository::get_model_config(&pool).await {
-                Ok(Some(config)) => config.ollama_endpoint,
-                Ok(None) => None,
-                Err(e) => {
-                    info!("Failed to retrieve Ollama endpoint: {}, using default", e);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        // Get CustomOpenAI config if provider is CustomOpenAI
-        let (custom_openai_endpoint, custom_openai_api_key, custom_openai_max_tokens, custom_openai_temperature, custom_openai_top_p) =
-            if provider == LLMProvider::CustomOpenAI {
-                match SettingsRepository::get_custom_openai_config(&pool).await {
-                    Ok(Some(config)) => {
-                        info!(
-                            "✓ Using custom OpenAI endpoint_origin={}",
-                            url_origin_for_log(&config.endpoint)
-                        );
-                        (
-                            Some(config.endpoint),
-                            config.api_key,
-                            config.max_tokens.map(|t| t as u32),
-                            config.temperature,
-                            config.top_p,
-                        )
-                    }
-                    Ok(None) => {
-                        let err_msg = "Custom OpenAI provider selected but no configuration found";
-                        Self::fail_and_cleanup(&pool, &meeting_id, started_at, err_msg).await;
-                        return;
-                    }
-                    Err(e) => {
-                        let err_msg = format!("Failed to retrieve custom OpenAI config: {}", e);
-                        Self::fail_and_cleanup(&pool, &meeting_id, started_at, &err_msg).await;
-                        return;
-                    }
-                }
-            } else {
-                (None, None, None, None, None)
-            };
-
-        // For CustomOpenAI, use its API key (if any) instead of the empty string
-        let final_api_key = if provider == LLMProvider::CustomOpenAI {
-            custom_openai_api_key.unwrap_or_default()
-        } else {
-            api_key
-        };
-
-        // Get Copilot CLI config if provider is CopilotCli (missing config is fine:
-        // the binary is auto-detected and auth falls back to `copilot login` credentials)
-        let copilot_cli_config = if provider == LLMProvider::CopilotCli {
-            match SettingsRepository::get_copilot_cli_config(&pool).await {
-                Ok(config) => {
-                    if config.is_some() {
-                        info!("✓ Using stored GitHub Copilot CLI config");
-                    }
-                    config
-                }
-                Err(e) => {
-                    warn!("Failed to retrieve Copilot CLI config: {}, using defaults", e);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        // Dynamically fetch context size based on provider and model
-        let token_threshold = if provider == LLMProvider::Ollama {
-            match METADATA_CACHE.get_or_fetch(&model_name, ollama_endpoint.as_deref()).await {
-                Ok(metadata) => {
-                    // Reserve 300 tokens for prompt overhead
-                    let optimal = metadata.context_size.saturating_sub(300);
-                    info!(
-                        "✓ Using dynamic context for {}: {} tokens (chunk size: {})",
-                        model_name, metadata.context_size, optimal
-                    );
-                    optimal
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to fetch context for {}: {}. Using default 4000",
-                        model_name, e
-                    );
-                    4000  // Fallback to safe default
-                }
-            }
-        } else if provider == LLMProvider::BuiltInAI {
-            // Get model's context size from registry
-            use crate::summary::summary_engine::models;
-            let model = models::get_model_by_name(&model_name)
-                .ok_or_else(|| format!("Unknown model: {}", model_name));
-
-            match model {
-                Ok(model_def) => {
-                    // Reserve 300 tokens for prompt overhead
-                    let optimal = model_def.context_size.saturating_sub(300) as usize;
-                    info!(
-                        "✓ Using BuiltInAI context size: {} tokens (chunk size: {})",
-                        model_def.context_size, optimal
-                    );
-                    optimal
-                }
-                Err(e) => {
-                    warn!("{}, using default 2048", e);
-                    1748  // 2048 - 300 for overhead
-                }
-            }
-        } else {
-            // Cloud providers (OpenAI, Claude, Groq, CustomOpenAI, CopilotCli) handle large contexts automatically
-            100000  // Effectively unlimited for single-pass processing
-        };
-
-        // Data root for BuiltInAI provider model resolution
-        let app_data_dir = Some(crate::storage::root());
+        let token_threshold = target.context_tokens().await;
 
         if let Some(code) = &summary_language {
             info!("📝 Summary language preference: {}", code);
@@ -683,11 +533,11 @@ impl SummaryService {
             token_threshold,
             &model_provider,
             &model_name,
-            ollama_endpoint.as_deref(),
-            custom_openai_endpoint.as_deref(),
-            custom_openai_max_tokens,
-            custom_openai_temperature,
-            custom_openai_top_p,
+            target.ollama_endpoint.as_deref(),
+            target.custom_openai_endpoint.as_deref(),
+            target.max_tokens,
+            target.temperature,
+            target.top_p,
         );
 
         let cached_english = match SummaryProcessesRepository::get_summary_data(&pool, &meeting_id).await {
@@ -720,9 +570,9 @@ impl SummaryService {
         let client = reqwest::Client::new();
         let result = generate_meeting_summary(
             &client,
-            &provider,
-            &model_name,
-            &final_api_key,
+            &target.provider,
+            &target.model_name,
+            &target.api_key,
             &text,
             &custom_prompt,
             calendar_context.as_deref(),
@@ -730,13 +580,13 @@ impl SummaryService {
             &template_id,
             &template,
             token_threshold,
-            ollama_endpoint.as_deref(),
-            custom_openai_endpoint.as_deref(),
-            custom_openai_max_tokens,
-            custom_openai_temperature,
-            custom_openai_top_p,
-            app_data_dir.as_ref(),
-            copilot_cli_config.as_ref(),
+            target.ollama_endpoint.as_deref(),
+            target.custom_openai_endpoint.as_deref(),
+            target.max_tokens,
+            target.temperature,
+            target.top_p,
+            target.app_data_dir.as_ref(),
+            target.copilot_cli_config.as_ref(),
             Some(&cancellation_token),
             summary_language.as_deref(),
             detected_summary_language.as_deref(),

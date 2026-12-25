@@ -10,6 +10,7 @@ import {
   CalendarDays,
   CheckCircle2,
   Circle,
+  ClipboardList,
   FileText,
   GlobeIcon,
   Mic,
@@ -21,6 +22,7 @@ import { Button } from '@/components/ui/button';
 import { useSidebar, type CurrentMeeting } from '@/components/Sidebar/SidebarProvider';
 import { MISSING_STAGE_FILTERS, isMissingStage, type MeetingStage } from '@/components/Sidebar/meetingStages';
 import { useConfig } from '@/contexts/ConfigContext';
+import { useMeetingBrief } from '@/contexts/MeetingBriefProvider';
 import { useTauriEvent } from '@/hooks/useTauriEvent';
 import { ModalType } from '@/hooks/useModalState';
 import { BackgroundJobsPanel } from '@/components/shared/BackgroundJobsPanel';
@@ -127,6 +129,7 @@ function Chip({ label, value, muted, onClick }: { label: string; value: string; 
  */
 export function HomeDashboard({ recordingControls, showModal }: HomeDashboardProps) {
   const router = useRouter();
+  const { openBrief } = useMeetingBrief();
   const { meetings, missingFilter, setMissingFilter, isCollapsed, toggleCollapse } = useSidebar();
   const {
     transcriptModelConfig,
@@ -356,6 +359,10 @@ export function HomeDashboard({ recordingControls, showModal }: HomeDashboardPro
                             <span className="text-xs text-gray-400">Not recorded</span>
                           ) : (
                             <>
+                              <Button size="sm" variant="ghost" onClick={() => openBrief(event)} title="What earlier meetings left open">
+                                <ClipboardList />
+                                Brief
+                              </Button>
                               {canJoinAndRecord && event.teams_join_url && (
                                 <Button size="sm" variant="outline" onClick={() => void joinAndRecord(event)}>
                                   Join and record
