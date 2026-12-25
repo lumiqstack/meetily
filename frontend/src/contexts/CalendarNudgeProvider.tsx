@@ -8,6 +8,8 @@ import { useConfig } from '@/contexts/ConfigContext';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import Analytics from '@/lib/analytics';
 import { armJoinAndRecord, stashCalendarEventForAutoStart } from '@/lib/calendar-handoff';
+import { getMeetingBrief, type MeetingBrief } from '@/lib/meeting-memory';
+import { useMeetingBrief } from '@/contexts/MeetingBriefProvider';
 import type { CalendarEvent } from '@/types/calendar';
 
 export type { CalendarEvent } from '@/types/calendar';
@@ -32,6 +34,22 @@ function describeStart(startsInSeconds: number): string {
   return `starts in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
 }
 
+/** The brief for the nudge's event; a failure only hides the link. */
+async function briefFor(event: CalendarEvent): Promise<MeetingBrief | null> {
+  try {
+    return await getMeetingBrief(event);
+  } catch (error) {
+    console.warn('[CalendarNudge] Brief unavailable:', error);
+    return null;
+  }
+}
+
+function briefLabel(brief: MeetingBrief): string {
+  const open = brief.open_items.length;
+  if (open === 0) return 'View the brief from earlier meetings';
+  return `View the brief: ${open} open ${open === 1 ? 'item' : 'items'} from earlier meetings`;
+}
+
 /**
  * Shows the in-app nudge for an upcoming Teams meeting from the Outlook
  * calendar. The system notification is raised by the Rust core; this toast
@@ -41,6 +59,9 @@ function describeStart(startsInSeconds: number): string {
 export function CalendarNudgeProvider({ children }: { children: React.ReactNode }) {
   const recordingState = useRecordingState();
   const { calendarSettings, meetingDetectionSettings } = useConfig();
+  const { openBrief } = useMeetingBrief();
+  const openBriefRef = useRef(openBrief);
+  openBriefRef.current = openBrief;
 
   const recordingStateRef = useRef(recordingState);
   const settingsRef = useRef(calendarSettings);
@@ -65,7 +86,7 @@ export function CalendarNudgeProvider({ children }: { children: React.ReactNode 
     let cleanedUp = false;
 
     listen<CalendarMeetingUpcomingPayload>(UPCOMING_EVENT, (event) => {
-      showNudge(event.payload);
+      void briefFor(event.payload.event).then((brief) => showNudge(event.payload, brief));
     }).then((fn) => {
       if (cleanedUp) {
         fn();
@@ -82,7 +103,7 @@ export function CalendarNudgeProvider({ children }: { children: React.ReactNode 
     };
   }, []);
 
-  const showNudge = (payload: CalendarMeetingUpcomingPayload) => {
+  const showNudge = (payload: CalendarMeetingUpcomingPayload, brief: MeetingBrief | null) => {
     // The backend only emits while enabled, but settings can change between
     // the emit and the render.
     if (settingsRef.current && !settingsRef.current.calendar_enabled) return;
@@ -124,6 +145,18 @@ export function CalendarNudgeProvider({ children }: { children: React.ReactNode 
             {event.organizer ? `Organized by ${event.organizer}. ` : ''}
             Record this Teams meeting with Meetily?
           </p>
+          {brief && brief.related.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                Analytics.trackButtonClick('calendar_nudge_brief', 'calendar_nudge');
+                openBriefRef.current(event);
+              }}
+              className="text-xs text-blue-600 hover:underline text-left"
+            >
+              {briefLabel(brief)}
+            </button>
+          )}
           <div className="flex flex-wrap gap-2">
             {canJoinAndRecord && (
               <button

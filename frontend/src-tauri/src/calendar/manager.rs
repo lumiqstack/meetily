@@ -230,9 +230,26 @@ async fn show_nudge_notification<R: Runtime>(app_handle: &AppHandle<R>, event: &
         return;
     };
     let minutes = ((starts_in_seconds.max(0) + 59) / 60) as u64;
-    let notification = Notification::meeting_reminder(minutes, Some(event.title.clone()));
+    let mut notification = Notification::meeting_reminder(minutes, Some(event.title.clone()));
+    if let Some(line) = brief_line(app_handle, event).await {
+        notification.body = format!("{} · {}", notification.body, line);
+    }
     if let Err(error) = manager.show_notification(notification).await {
         warn!("Calendar nudge notification failed: {error}");
+    }
+}
+
+/// What the pre-meeting brief has for this event, in one line. The brief
+/// is read from stored summaries, so this costs one database pass.
+async fn brief_line<R: Runtime>(app_handle: &AppHandle<R>, event: &CalendarEvent) -> Option<String> {
+    let state = app_handle.try_state::<crate::state::AppState>()?;
+    let target = crate::memory::brief::target_for_event(event);
+    match crate::memory::brief::build(state.db_manager.pool(), &target).await {
+        Ok(brief) => brief.notification_line(),
+        Err(error) => {
+            warn!("Pre-meeting brief failed: {error}");
+            None
+        }
     }
 }
 

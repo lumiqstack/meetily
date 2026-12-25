@@ -44,6 +44,7 @@ pub mod console_utils;
 pub mod database;
 pub mod diarization;
 pub mod meeting_detection;
+pub mod memory;
 pub mod calendar;
 pub mod doodle;
 pub mod notifications;
@@ -1093,6 +1094,10 @@ pub fn run() {
             calendar::commands::get_calendar_events,
             calendar::commands::refresh_calendar_now,
             calendar::commands::open_teams_join_url,
+            memory::commands::ask_meetings,
+            memory::commands::cancel_ask_meetings,
+            memory::commands::get_meeting_brief,
+            memory::commands::set_action_item_done,
             // System audio capture commands
             audio::system_audio_commands::start_system_audio_capture_command,
             audio::system_audio_commands::list_system_audio_devices_command,

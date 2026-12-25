@@ -25,6 +25,7 @@ import { UpdateCheckProvider } from '@/components/UpdateCheckProvider'
 import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcessingProvider'
 import { TeamsMeetingDetectionProvider } from '@/contexts/TeamsMeetingDetectionProvider'
 import { CalendarNudgeProvider } from '@/contexts/CalendarNudgeProvider'
+import { MeetingBriefProvider } from '@/contexts/MeetingBriefProvider'
 import { ImportAudioDialog, ImportDropOverlay } from '@/components/ImportAudio'
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
@@ -248,6 +249,7 @@ export default function RootLayout({
                         <TooltipProvider>
                           <RecordingPostProcessingProvider>
                             <TeamsMeetingDetectionProvider>
+                            <MeetingBriefProvider>
                             <CalendarNudgeProvider>
                               <ImportDialogProvider onOpen={handleOpenImportDialog}>
                                 {/* Download progress toast provider - listens for background downloads */}
@@ -275,6 +277,7 @@ export default function RootLayout({
                                 />
                               </ImportDialogProvider>
                             </CalendarNudgeProvider>
+                            </MeetingBriefProvider>
                             </TeamsMeetingDetectionProvider>
                           </RecordingPostProcessingProvider>
                         </TooltipProvider>
