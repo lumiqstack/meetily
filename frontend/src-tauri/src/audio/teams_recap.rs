@@ -168,8 +168,9 @@ mod reading {
     pub(super) const START_WAIT: Duration = Duration::from_secs(180);
     /// Every later recap opens in a window where Teams has started.
     pub(super) const UNATTENDED_WAIT: Duration = Duration::from_secs(60);
-    /// What a recap gets for its notes to show, however late it opened.
-    const SUMMARY_WAIT: Duration = Duration::from_secs(45);
+    /// What a recap gets for its notes to show, however late it opened. Most
+    /// need 5 s. On 2026-12-26 one needed 43 s.
+    const SUMMARY_WAIT: Duration = Duration::from_secs(90);
     /// The longest a recap is read once its notes show. The page script scrolls
     /// through them a step a poll, so a long recap takes minutes. On 2026-12-23
     /// 7 were cut off while they were read, because opening and reading together
@@ -500,7 +501,7 @@ mod reading {
 
         #[test]
         fn a_recap_without_notes_gets_time_to_show_them_however_late_it_opened() {
-            for (opens_after_polls, ends_at) in [(6, secs(60)), (30, secs(90))] {
+            for (opens_after_polls, ends_at) in [(6, secs(99)), (30, secs(135))] {
                 let mut reading = Reading::unattended(secs(60));
                 polls(&mut reading, "waiting", opens_after_polls);
                 reading.observe("recap_open", &page(r#"{"status":"recap_open","step":"no AI summary tab"}"#));
