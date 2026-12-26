@@ -78,7 +78,7 @@ Use this checklist on Windows, signed in to Teams in Meetily's recap window (the
 - A recap without a connection for 5 minutes logs `no connection`, and is tried once more after the others. After 3 of them in a row the sync ends with `Teams recap sync stopped: no connection to Teams` and says how many recaps were not read. The last sync date stays as it was. Sync again with the network back: they import, and the others stay unchanged.
 - A Teams window that does not open is tried 3 times. Each failed try logs `The sign-in window did not open (try N of 3)` with the reason. When all 3 fail, the toast includes `Meetily could not open its sign-in window` and nothing is imported. When the cause is gone, the next sync works without a restart.
 - Point the vault at a missing folder and press `Sync Teams recaps`: the sync refuses before reading Teams, with the same message as the link import.
-- A recap with no AI notes yet counts as not ready on every sync until Teams finishes it, then counts as new. No window appears for it. It takes about a minute, or 3 if it is the sync's first recap, and the log shows `Teams recap: open after N s, but no AI summary within N s`, with what is missing, such as `no AI summary tab`.
+- A recap with no AI notes yet counts as not ready on every sync until Teams finishes it, then counts as new. No window appears for it. It takes about 2 minutes, or 3 if it is the sync's first recap, and the log shows `Teams recap: open after N s, but no AI summary within N s`, with what is missing, such as `no AI summary tab`.
 - Delete an imported meeting in Meetily and sync: an unchanged recap stays skipped and does not bring the meeting back.
 
 ## Privacy And Diagnostics
