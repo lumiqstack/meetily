@@ -127,6 +127,10 @@ pub enum MissedRecap {
     NoSummary,
     /// Teams did not open the recap in time.
     NotOpened { waited: std::time::Duration },
+    /// The recap's notes showed, but were not all read in time.
+    Unfinished { waited: std::time::Duration },
+    /// The recap's page did not load, which mostly means no connection.
+    Offline,
     /// The window or the page failed.
     Failed(anyhow::Error),
 }
@@ -140,13 +144,19 @@ impl std::fmt::Display for MissedRecap {
                 "Teams did not open this recap within {} seconds.",
                 waited.as_secs()
             ),
+            Self::Unfinished { waited } => write!(
+                f,
+                "Teams showed this recap, but Meetily had not read all of it after {} seconds.",
+                waited.as_secs()
+            ),
+            Self::Offline => f.write_str("The page of this recap did not load. Check the connection to Teams."),
             Self::Failed(error) => write!(f, "{error}"),
         }
     }
 }
 
-/// How long each recap of a sync may take, and how a read that ran out of
-/// time ends. Kept apart from the window so every platform tests it.
+/// How long a read may take, and how one that got no recap ends. Kept apart
+/// from the window so every platform tests it.
 #[cfg(any(target_os = "windows", test))]
 mod reading {
     use super::MissedRecap;
@@ -158,6 +168,26 @@ mod reading {
     pub(super) const START_WAIT: Duration = Duration::from_secs(180);
     /// Every later recap opens in a window where Teams has started.
     pub(super) const UNATTENDED_WAIT: Duration = Duration::from_secs(60);
+    /// What a recap gets for its notes to show, however late it opened. Most
+    /// need 5 s. On 2026-12-26 one needed 43 s.
+    const SUMMARY_WAIT: Duration = Duration::from_secs(90);
+    /// The longest a recap is read once its notes show. The page script scrolls
+    /// through them a step a poll, so a long recap takes minutes. On 2026-12-23
+    /// 7 were cut off while they were read, because opening and reading together
+    /// had a minute.
+    const NOTES_WAIT: Duration = Duration::from_secs(600);
+    /// What the script gets between two new notes or steps. If Teams moves the
+    /// page back to its top, it scrolls down again through what it has read.
+    const STALLED_WAIT: Duration = Duration::from_secs(120);
+    /// How long a recap waits for a connection before the sync goes on to the
+    /// next one. After a sleep the laptop had none for 4 minutes on 2026-12-23
+    /// and for 3 on 2026-12-25.
+    const OFFLINE_WAIT: Duration = Duration::from_secs(5 * 60);
+    /// How often a page without a connection loads its link again.
+    const RELOAD_EVERY: Duration = Duration::from_secs(10);
+    /// Polls come 12 s apart at most, when a page does not answer. After a
+    /// longer gap the computer has slept.
+    pub(super) const SLEPT_GAP: Duration = Duration::from_secs(45);
 
     pub(super) fn wait_for(earlier_reads: usize) -> Duration {
         if earlier_reads == 0 {
@@ -167,25 +197,38 @@ mod reading {
         }
     }
 
-    /// Where the page was while the script said `waiting`, as it reports it:
-    /// host and path with ids masked, never the query or the page's text.
+    /// What the script says beside its state, for the log. All of it is counts
+    /// and fixed words, except the page: host and path with ids masked, never
+    /// the query or the page's text.
     #[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]
-    pub(super) struct Whereabouts {
-        #[serde(default)]
+    #[serde(default)]
+    pub(super) struct Seen {
+        /// While `waiting`.
         page: Option<String>,
-        #[serde(default)]
         visibility: Option<String>,
-        #[serde(default)]
         focused: Option<bool>,
-        #[serde(default)]
         frames: Option<u64>,
+        signs: Vec<String>,
+        /// While `recap_open`: what is missing.
+        step: Option<String>,
+        /// Once the notes show.
+        sweep: Option<Sweep>,
     }
 
-    impl Whereabouts {
+    /// What a page without the recap may show.
+    const SIGNS: [&str; 6] = ["no access", "not available", "error", "other organization", "sign-in", "recap tab"];
+    /// What an open recap may miss.
+    const STEPS: [&str; 4] =
+        ["no AI summary tab", "opening the AI summary", "no notes in the AI summary", "expanding the notes"];
+
+    impl Seen {
         /// The page and how Teams sees the window, for the log, or `None` when
         /// the script said nothing about it.
         pub(super) fn place(&self) -> Option<String> {
-            let page: String = self.page.as_deref()?.chars().take(100).collect();
+            let mut page: String = self.page.as_deref()?.chars().take(100).collect();
+            if self.is_error_page() {
+                page.push_str(" (the browser's error page)");
+            }
             let visibility = match self.visibility.as_deref() {
                 Some("visible") => "visible",
                 Some("hidden") => "hidden",
@@ -196,44 +239,181 @@ mod reading {
                 Some(false) => "not focused",
                 None => "focus unknown",
             };
-            Some(format!("{page}, {visibility}, {focus}"))
+            let signs: Vec<&str> = SIGNS.into_iter().filter(|sign| self.signs.iter().any(|said| said == sign)).collect();
+            let shows = if signs.is_empty() { String::new() } else { format!(", shows: {}", signs.join(", ")) };
+            Some(format!("{page}, {visibility}, {focus}{shows}"))
         }
 
         /// Frames the page has drawn since it loaded.
         pub(super) fn frames(&self) -> Option<u64> {
             self.frames
         }
+
+        pub(super) fn step(&self) -> Option<&'static str> {
+            let said = self.step.as_deref()?;
+            STEPS.into_iter().find(|step| *step == said)
+        }
+
+        /// The browser shows its own error page: the link did not load.
+        fn is_error_page(&self) -> bool {
+            self.page.as_deref().is_some_and(|page| page.starts_with("chromewebdata"))
+        }
     }
 
-    /// What one read has seen of its recap, from the page script's states.
-    #[derive(Debug, Default)]
-    pub(super) struct Sighting {
+    /// How far the script got through a recap's notes.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+    pub(super) struct Sweep {
+        notes: usize,
+        tasks: usize,
+        /// Views it scrolled on from although their rows did not all show.
+        gaps: u32,
+        /// Scroll steps taken, and the pane they went through, in pixels.
+        steps: u32,
+        height: u32,
+        pane: u32,
+    }
+
+    impl Sweep {
+        fn progress(self) -> (usize, usize, u32) {
+            (self.notes, self.tasks, self.steps)
+        }
+    }
+
+    impl std::fmt::Display for Sweep {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let Self { notes, tasks, gaps, steps, height, pane } = self;
+            write!(f, "notes={notes}, tasks={tasks}, gaps={gaps}, {steps} steps down {height} px in a {pane} px pane")
+        }
+    }
+
+    /// What a read does next.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Turn {
+        Poll,
+        /// The page has no connection: load the link again, then poll.
+        Reload,
+        TimeUp,
+        /// The computer slept, which can leave the page half loaded: start over.
+        Slept,
+        /// There was no connection for [`OFFLINE_WAIT`].
+        Offline,
+    }
+
+    /// One read of a recap: what its page has shown, and the time it has used.
+    #[derive(Debug)]
+    pub(super) struct Reading {
+        wait: Duration,
+        /// A person waits for this recap, so every second counts. In a sync,
+        /// time asleep or without a connection does not.
+        attended: bool,
+        used: Duration,
+        disconnected: bool,
+        offline: Duration,
+        reloaded_at: Duration,
         opened_after: Option<Duration>,
+        notes_after: Option<Duration>,
+        /// When the script last got further through the notes.
+        progress_after: Duration,
+        /// What the open recap missed last.
+        step: Option<&'static str>,
+        sweep: Option<Sweep>,
         last_wait: Option<String>,
     }
 
-    impl Sighting {
-        pub(super) fn observe(&mut self, status: &str, elapsed: Duration) {
-            if self.opened_after.is_none()
-                && matches!(status, "recap_open" | "collecting_recap" | "waiting_tasks" | "ready")
-            {
-                self.opened_after = Some(elapsed);
+    impl Reading {
+        /// Of a recap in a sync.
+        pub(super) fn unattended(wait: Duration) -> Self {
+            Self {
+                wait,
+                attended: false,
+                used: Duration::ZERO,
+                disconnected: false,
+                offline: Duration::ZERO,
+                reloaded_at: Duration::ZERO,
+                opened_after: None,
+                notes_after: None,
+                progress_after: Duration::ZERO,
+                step: None,
+                sweep: None,
+                last_wait: None,
             }
         }
 
-        /// Note where the page waited, for the read's last log line.
-        pub(super) fn waited_on(&mut self, whereabouts: &Whereabouts) {
-            if let Some(place) = whereabouts.place() {
-                self.last_wait = Some(match whereabouts.frames() {
+        /// Of a recap someone asked for.
+        pub(super) fn attended(wait: Duration) -> Self {
+            Self { attended: true, ..Self::unattended(wait) }
+        }
+
+        pub(super) fn is_attended(&self) -> bool {
+            self.attended
+        }
+
+        /// Wait until `wait` has been used in all.
+        pub(super) fn wait_until(&mut self, wait: Duration) {
+            self.wait = wait;
+        }
+
+        /// Count the time since the last poll and say what to do now.
+        pub(super) fn pass(&mut self, since_last: Duration) -> Turn {
+            if !self.attended {
+                if since_last >= SLEPT_GAP {
+                    return Turn::Slept;
+                }
+                if self.disconnected {
+                    self.offline += since_last;
+                    if self.offline >= OFFLINE_WAIT {
+                        return Turn::Offline;
+                    }
+                    if self.offline - self.reloaded_at >= RELOAD_EVERY {
+                        self.reloaded_at = self.offline;
+                        return Turn::Reload;
+                    }
+                    return Turn::Poll;
+                }
+            }
+            self.used += since_last;
+            if self.used < self.limit() {
+                Turn::Poll
+            } else {
+                Turn::TimeUp
+            }
+        }
+
+        fn limit(&self) -> Duration {
+            let earned = match (self.opened_after, self.notes_after) {
+                (_, Some(notes)) => (self.progress_after + STALLED_WAIT).min(notes + NOTES_WAIT),
+                (Some(opened), None) => opened + SUMMARY_WAIT,
+                (None, None) => Duration::ZERO,
+            };
+            self.wait.max(earned)
+        }
+
+        /// Take in what the script said about the page.
+        pub(super) fn observe(&mut self, status: &str, seen: &Seen) {
+            let notes_show = matches!(status, "collecting_recap" | "waiting_tasks" | "ready");
+            if notes_show {
+                if self.notes_after.is_none() || seen.sweep.map(Sweep::progress) != self.sweep.map(Sweep::progress) {
+                    self.progress_after = self.used;
+                }
+                self.notes_after.get_or_insert(self.used);
+            }
+            if notes_show || status == "recap_open" {
+                self.opened_after.get_or_insert(self.used);
+            }
+            self.step = seen.step().or(self.step);
+            self.sweep = seen.sweep.or(self.sweep);
+            self.disconnected = status == "waiting" && seen.is_error_page();
+            if let Some(place) = seen.place().filter(|_| status == "waiting") {
+                self.last_wait = Some(match seen.frames() {
                     Some(frames) => format!("{place}, {frames} frames"),
                     None => place,
                 });
             }
         }
 
-        /// Where the page last waited, with its frame count then.
-        pub(super) fn last_wait(&self) -> Option<&str> {
-            self.last_wait.as_deref()
+        /// The time that counted so far.
+        pub(super) fn used(&self) -> Duration {
+            self.used
         }
 
         /// How long after its link the recap first showed, if it did.
@@ -241,11 +421,30 @@ mod reading {
             self.opened_after
         }
 
-        /// How a read that ran out of time after `waited` ends.
-        pub(super) fn missed(&self, waited: Duration) -> MissedRecap {
-            match self.opened_after {
-                Some(_) => MissedRecap::NoSummary,
-                None => MissedRecap::NotOpened { waited },
+        /// How a read whose time is up ends.
+        pub(super) fn missed(&self) -> MissedRecap {
+            match (self.notes_after, self.opened_after) {
+                (Some(notes), _) => MissedRecap::Unfinished { waited: self.used - notes },
+                (None, Some(_)) => MissedRecap::NoSummary,
+                (None, None) => MissedRecap::NotOpened { waited: self.used },
+            }
+        }
+
+        /// The log's line for a recap that was read.
+        pub(super) fn extracted(&self) -> String {
+            format!("extracted after {} s: {}", self.used.as_secs(), self.sweep.unwrap_or_default())
+        }
+
+        /// The log's line for one that was not.
+        pub(super) fn story(&self) -> String {
+            let secs = self.used.as_secs();
+            let step = self.step.map(|step| format!(": {step}")).unwrap_or_default();
+            let sweep = self.sweep.map(|sweep| format!(": {sweep}")).unwrap_or_default();
+            match (self.notes_after, self.opened_after, &self.last_wait) {
+                (Some(notes), _, _) => format!("notes shown after {} s, but not all read within {secs} s{sweep}", notes.as_secs()),
+                (None, Some(opened), _) => format!("open after {} s, but no AI summary within {secs} s{step}", opened.as_secs()),
+                (None, None, Some(place)) => format!("not open within {secs} s, last waiting on {place}"),
+                (None, None, None) => format!("not open within {secs} s"),
             }
         }
     }
@@ -254,8 +453,32 @@ mod reading {
     mod tests {
         use super::*;
 
+        const POLL: Duration = Duration::from_millis(1500);
+
         fn secs(value: u64) -> Duration {
             Duration::from_secs(value)
+        }
+
+        fn page(json: &str) -> Seen {
+            serde_json::from_str(json).unwrap()
+        }
+
+        /// Poll every 1.5 s, the page saying `status`, until the read has to do
+        /// something else.
+        fn run(reading: &mut Reading, status: &str, page: &Seen) -> Turn {
+            loop {
+                match reading.pass(POLL) {
+                    Turn::Poll => reading.observe(status, page),
+                    turn => return turn,
+                }
+            }
+        }
+
+        fn polls(reading: &mut Reading, status: &str, count: usize) {
+            for _ in 0..count {
+                assert_eq!(reading.pass(POLL), Turn::Poll);
+                reading.observe(status, &Seen::default());
+            }
         }
 
         #[test]
@@ -266,59 +489,182 @@ mod reading {
         }
 
         #[test]
-        fn a_read_that_ran_out_of_time_is_not_ready_only_if_the_recap_opened() {
-            let mut sighting = Sighting::default();
-            for status in ["waiting", "opening_web", "launcher", "signed_in_chat", "waiting"] {
-                sighting.observe(status, secs(30));
-            }
-            assert_eq!(sighting.opened_after(), None);
-            assert!(matches!(sighting.missed(secs(60)), MissedRecap::NotOpened { waited } if waited == secs(60)));
-            assert_eq!(sighting.missed(secs(60)).to_string(), "Teams did not open this recap within 60 seconds.");
-
-            sighting.observe("recap_open", secs(14));
-            sighting.observe("collecting_recap", secs(20));
-            assert_eq!(sighting.opened_after(), Some(secs(14)), "the first sighting counts");
-            assert!(matches!(sighting.missed(secs(60)), MissedRecap::NoSummary));
+        fn a_recap_that_does_not_open_ends_after_its_wait() {
+            let mut reading = Reading::unattended(secs(60));
+            polls(&mut reading, "opening_web", 2);
+            assert_eq!(run(&mut reading, "waiting", &Seen::default()), Turn::TimeUp);
+            assert_eq!(reading.opened_after(), None);
+            assert!(matches!(reading.missed(), MissedRecap::NotOpened { waited } if waited == secs(60)));
+            assert_eq!(reading.missed().to_string(), "Teams did not open this recap within 60 seconds.");
+            assert_eq!(reading.story(), "not open within 60 s");
         }
 
         #[test]
-        fn a_waiting_page_is_logged_by_host_path_visibility_and_frames() {
-            let seen: Whereabouts = serde_json::from_str(
-                r#"{"status":"waiting","page":"login.microsoftonline.com/{id}/oauth2/v2.0/authorize","visibility":"hidden","focused":false,"frames":0}"#,
-            )
-            .unwrap();
+        fn a_recap_without_notes_gets_time_to_show_them_however_late_it_opened() {
+            for (opens_after_polls, ends_at) in [(6, secs(99)), (30, secs(135))] {
+                let mut reading = Reading::unattended(secs(60));
+                polls(&mut reading, "waiting", opens_after_polls);
+                reading.observe("recap_open", &page(r#"{"status":"recap_open","step":"no AI summary tab"}"#));
+                assert_eq!(run(&mut reading, "recap_open", &page(r#"{"step":"Budget with Alex"}"#)), Turn::TimeUp);
+                assert_eq!(reading.used(), ends_at);
+                assert!(matches!(reading.missed(), MissedRecap::NoSummary));
+                assert!(reading.story().ends_with(": no AI summary tab"), "{}", reading.story());
+            }
+        }
+
+        /// The page of a recap whose reading got `steps` down.
+        fn swept(steps: usize) -> Seen {
+            page(&format!(
+                r#"{{"sweep":{{"notes":80,"tasks":9,"gaps":1,"steps":{steps},"height":36000,"pane":300}}}}"#
+            ))
+        }
+
+        /// A recap that showed its notes after 13.5 s and got `steps` down.
+        fn long_recap(steps: usize) -> Reading {
+            let mut reading = Reading::unattended(secs(60));
+            polls(&mut reading, "waiting", 5);
+            polls(&mut reading, "recap_open", 3);
+            for step in 1..=steps {
+                assert_eq!(reading.pass(POLL), Turn::Poll, "step {step}");
+                reading.observe("collecting_recap", &swept(step));
+            }
+            reading
+        }
+
+        #[test]
+        fn a_long_recap_is_read_for_as_long_as_the_script_gets_further() {
+            // On 2026-12-24 one was open after 7 s, showed its notes at 11 s,
+            // and was still being read when the sync gave it up at 60 s.
+            let reading = long_recap(160);
+            assert_eq!(
+                reading.extracted(),
+                "extracted after 252 s: notes=80, tasks=9, gaps=1, 160 steps down 36000 px in a 300 px pane"
+            );
+
+            // It does end, and it is not taken for a recap without a summary.
+            let mut reading = long_recap(400);
+            assert_eq!(reading.pass(POLL), Turn::TimeUp);
+            assert_eq!(reading.used(), Duration::from_millis(13_500) + NOTES_WAIT);
+            assert_eq!(
+                reading.missed().to_string(),
+                "Teams showed this recap, but Meetily had not read all of it after 600 seconds."
+            );
+        }
+
+        #[test]
+        fn a_recap_the_script_gets_no_further_in_ends_2_minutes_later() {
+            let mut reading = long_recap(40);
+            // The pane's height is no progress: Teams may measure its rows anew.
+            let taller = page(r#"{"sweep":{"notes":80,"tasks":9,"gaps":1,"steps":40,"height":36200,"pane":300}}"#);
+            assert_eq!(run(&mut reading, "collecting_recap", &taller), Turn::TimeUp);
+            assert_eq!(reading.used(), secs(72) + STALLED_WAIT);
+            assert_eq!(
+                reading.story(),
+                "notes shown after 13 s, but not all read within 192 s: notes=80, tasks=9, gaps=1, 40 steps down 36200 px in a 300 px pane"
+            );
+        }
+
+        #[test]
+        fn a_sync_starts_a_recap_over_when_the_computer_slept() {
+            let mut reading = Reading::unattended(secs(60));
+            polls(&mut reading, "waiting", 3);
+            // A page that does not answer holds a poll for 10 s; that is no sleep.
+            assert_eq!(reading.pass(secs(12)), Turn::Poll);
+            assert_eq!(reading.pass(secs(1003)), Turn::Slept);
+        }
+
+        #[test]
+        fn time_without_a_connection_does_not_count_and_the_link_loads_again() {
+            let offline = page(r#"{"page":"chromewebdata/","visibility":"visible","focused":false,"frames":81}"#);
+            let mut reading = Reading::unattended(secs(60));
+            polls(&mut reading, "waiting", 2);
+            reading.observe("waiting", &offline);
+            let mut reloads = 0;
+            for _ in 0..160 {
+                match reading.pass(POLL) {
+                    Turn::Reload => reloads += 1,
+                    turn => assert_eq!(turn, Turn::Poll),
+                }
+                reading.observe("waiting", &offline);
+            }
+            assert_eq!(reading.used(), secs(3), "4 minutes offline used none of the recap's time");
+            assert!((20..=24).contains(&reloads), "{reloads} reloads in 240 s");
+
+            // Back online, the recap has the rest of its minute.
+            reading.observe("waiting", &Seen::default());
+            polls(&mut reading, "waiting", 30);
+            polls(&mut reading, "recap_open", 1);
+            assert_eq!(reading.opened_after(), Some(Duration::from_millis(49_500)));
+        }
+
+        #[test]
+        fn a_recap_waits_5_minutes_for_a_connection() {
+            let offline = page(r#"{"page":"chromewebdata/"}"#);
+            let mut reading = Reading::unattended(secs(60));
+            reading.observe("waiting", &offline);
+            let mut waited = Duration::ZERO;
+            while matches!(reading.pass(POLL), Turn::Poll | Turn::Reload) {
+                reading.observe("waiting", &offline);
+                waited += POLL;
+            }
+            assert_eq!(waited + POLL, OFFLINE_WAIT);
+            assert_eq!(reading.pass(POLL), Turn::Offline);
+            assert!(reading.story().contains("chromewebdata/ (the browser's error page), "), "{}", reading.story());
+        }
+
+        #[test]
+        fn a_person_waiting_is_never_kept_longer_by_sleep_or_a_lost_connection() {
+            let offline = page(r#"{"page":"chromewebdata/"}"#);
+            let mut reading = Reading::attended(secs(25));
+            assert!(reading.is_attended());
+            assert_eq!(run(&mut reading, "waiting", &offline), Turn::TimeUp);
+            assert_eq!(reading.used(), Duration::from_millis(25_500));
+            // The window then shows, for them to sign in or retry.
+            reading.wait_until(reading.used() + secs(300));
+            assert_eq!(reading.pass(secs(100)), Turn::Poll);
+            assert_eq!(reading.pass(secs(200)), Turn::TimeUp);
+        }
+
+        #[test]
+        fn a_waiting_page_is_logged_by_host_path_visibility_signs_and_frames() {
+            let seen = page(
+                r#"{"status":"waiting","page":"login.microsoftonline.com/{id}/oauth2/v2.0/authorize","visibility":"hidden","focused":false,"frames":0,"signs":[]}"#,
+            );
             assert_eq!(
                 seen.place().as_deref(),
                 Some("login.microsoftonline.com/{id}/oauth2/v2.0/authorize, hidden, not focused")
             );
-            let mut sighting = Sighting::default();
-            assert_eq!(sighting.last_wait(), None);
-            sighting.waited_on(&seen);
+            let mut reading = Reading::unattended(secs(60));
+            reading.observe("waiting", &seen);
             assert_eq!(
-                sighting.last_wait(),
-                Some("login.microsoftonline.com/{id}/oauth2/v2.0/authorize, hidden, not focused, 0 frames")
+                reading.story(),
+                "not open within 0 s, last waiting on login.microsoftonline.com/{id}/oauth2/v2.0/authorize, hidden, not focused, 0 frames"
             );
 
-            // Only fixed words for visibility, and a page name of bounded length.
-            let odd: Whereabouts = serde_json::from_str(&format!(
-                r#"{{"page":"{}","visibility":"prerender <b>"}}"#,
+            // Only fixed words for visibility and signs, and a page name of
+            // bounded length.
+            let odd = page(&format!(
+                r#"{{"page":"{}","visibility":"prerender <b>","signs":["Budget with Alex","error","no access"]}}"#,
                 "a".repeat(300)
-            ))
-            .unwrap();
-            assert_eq!(odd.place(), Some(format!("{}, visibility unknown, focus unknown", "a".repeat(100))));
-            // A script that says nothing about the page leaves no line.
-            let silent: Whereabouts = serde_json::from_str(r#"{"status":"waiting"}"#).unwrap();
+            ));
+            assert_eq!(
+                odd.place(),
+                Some(format!("{}, visibility unknown, focus unknown, shows: no access, error", "a".repeat(100)))
+            );
+            // A script that says nothing about the page leaves the last place.
+            let silent = page(r#"{"status":"waiting"}"#);
             assert_eq!(silent.place(), None);
-            sighting.waited_on(&silent);
-            assert!(sighting.last_wait().unwrap().starts_with("login.microsoftonline.com"));
+            reading.observe("waiting", &silent);
+            assert!(reading.story().contains("last waiting on login.microsoftonline.com"));
         }
 
         #[test]
         fn every_state_inside_the_recap_counts_as_open() {
             for status in ["recap_open", "collecting_recap", "waiting_tasks", "ready"] {
-                let mut sighting = Sighting::default();
-                sighting.observe(status, secs(5));
-                assert_eq!(sighting.opened_after(), Some(secs(5)), "{status}");
+                let mut reading = Reading::unattended(secs(60));
+                assert_eq!(reading.pass(secs(5)), Turn::Poll);
+                reading.observe(status, &Seen::default());
+                assert_eq!(reading.opened_after(), Some(secs(5)), "{status}");
             }
         }
     }
@@ -351,6 +697,7 @@ pub fn validate_recap_url(input: &str) -> Result<Url> {
 
 #[cfg(target_os = "windows")]
 pub(crate) mod windows {
+    use super::reading::{Reading, Turn, SLEPT_GAP};
     use super::*;
     use ::windows::core::{Interface, PWSTR};
     use serde::Deserialize;
@@ -381,7 +728,15 @@ pub(crate) mod windows {
         #[serde(default)]
         tasks: Vec<String>,
         #[serde(flatten)]
-        whereabouts: super::reading::Whereabouts,
+        seen: super::reading::Seen,
+    }
+
+    /// How polling a recap's page ended.
+    enum Polled {
+        Read(TeamsRecap),
+        TimeUp,
+        Slept,
+        Offline,
     }
 
     /// The window's title while a sync reads its recaps.
@@ -495,19 +850,30 @@ pub(crate) mod windows {
         Ok(TeamsRecap { markdown })
     }
 
+    /// How long Teams may stay on its app-choice page, or show notes without
+    /// their tasks, before a read fails.
+    const STUCK_AFTER: Duration = Duration::from_secs(45);
+
     async fn poll<R: Runtime>(
         window: &WebviewWindow<R>,
-        deadline: tokio::time::Instant,
         source_url: &Url,
         navigation: &mut navigation::Navigation,
-        sighting: &mut super::reading::Sighting,
-        started: tokio::time::Instant,
-        interactive: bool,
-    ) -> Result<Option<TeamsRecap>> {
+        reading: &mut Reading,
+    ) -> Result<Polled> {
         let mut launcher_since = None;
         let mut tasks_since = None;
         let mut previous_state = String::new();
-        while tokio::time::Instant::now() < deadline {
+        let mut last_poll = tokio::time::Instant::now();
+        loop {
+            let now = tokio::time::Instant::now();
+            match reading.pass(now - last_poll) {
+                Turn::Poll => {}
+                Turn::Reload => window.navigate(source_url.clone())?,
+                Turn::TimeUp => return Ok(Polled::TimeUp),
+                Turn::Slept => return Ok(Polled::Slept),
+                Turn::Offline => return Ok(Polled::Offline),
+            }
+            last_poll = now;
             if window.url().is_err() {
                 return Err(anyhow!(
                     "The Teams recap window was closed. Retry the import when ready."
@@ -527,28 +893,26 @@ pub(crate) mod windows {
                         "recap_open" => "recap_open",
                         _ => "waiting",
                     };
-                    let place = if status == "waiting" { probe.whereabouts.place() } else { None };
-                    let state = match &place {
-                        Some(place) => format!("{status} on {place}"),
-                        None => status.to_owned(),
+                    let place = if status == "waiting" { probe.seen.place() } else { None };
+                    let state = match (&place, probe.seen.step()) {
+                        (Some(place), _) => format!("{status} on {place}"),
+                        (None, Some(step)) => format!("{status}, {step}"),
+                        (None, None) => status.to_owned(),
                     };
                     if state != previous_state {
-                        match probe.whereabouts.frames().filter(|_| place.is_some()) {
+                        match probe.seen.frames().filter(|_| place.is_some()) {
                             Some(frames) => log::info!("Teams recap state: {state}, {frames} frames"),
                             None => log::info!("Teams recap state: {state}"),
                         }
                         previous_state = state;
                     }
-                    if place.is_some() {
-                        sighting.waited_on(&probe.whereabouts);
-                    }
-                    sighting.observe(status, started.elapsed());
-                    match navigation.observe(status, started.elapsed().as_millis() as u64) {
+                    reading.observe(status, &probe.seen);
+                    match navigation.observe(status, reading.used().as_millis() as u64) {
                         navigation::Action::RetryLink => {
                             log::info!(
                                 "Teams recap: retrying original link after sign-in restored a chat"
                             );
-                            if interactive {
+                            if reading.is_attended() {
                                 window.set_title("Teams recap — reopening requested meeting")?;
                                 window.show()?;
                             }
@@ -562,26 +926,21 @@ pub(crate) mod windows {
                         }
                         navigation::Action::Wait => {}
                     }
-                    if probe.status == "ready" {
-                        log::info!(
-                            "Teams recap extracted after {} s: notes={}, tasks={}",
-                            started.elapsed().as_secs(),
-                            probe.notes.len(),
-                            probe.tasks.len()
-                        );
-                        return format_recap(probe).map(Some);
+                    if status == "ready" {
+                        log::info!("Teams recap {}", reading.extracted());
+                        return format_recap(probe).map(Polled::Read);
                     }
                     if status == "waiting_tasks" {
-                        let since = tasks_since.get_or_insert_with(tokio::time::Instant::now);
-                        if since.elapsed() > Duration::from_secs(45) {
+                        let since = *tasks_since.get_or_insert(reading.used());
+                        if reading.used() - since > STUCK_AFTER {
                             return Err(anyhow!("Teams meeting notes loaded, but its Follow-up tasks section could not be read. No partial recap was saved. Open Follow-up tasks in the recap window and retry."));
                         }
                     } else {
                         tasks_since = None;
                     }
-                    if probe.status == "launcher" || probe.status == "opening_web" {
-                        let since = launcher_since.get_or_insert_with(tokio::time::Instant::now);
-                        if since.elapsed() > Duration::from_secs(45) {
+                    if status == "launcher" || status == "opening_web" {
+                        let since = *launcher_since.get_or_insert(reading.used());
+                        if reading.used() - since > STUCK_AFTER {
                             return Err(anyhow!(
                                 "Teams stayed on its app-choice page. Select the web/browser option in Meetily's sign-in window, not the Teams desktop app, then retry."
                             ));
@@ -593,7 +952,6 @@ pub(crate) mod windows {
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
-        Ok(None)
     }
 
     /// The hidden window every Teams flow here uses, on the shared profile,
@@ -620,22 +978,21 @@ pub(crate) mod windows {
 
         let result = async {
             window.navigate(url.clone())?;
-            let started = tokio::time::Instant::now();
             let mut navigation = navigation::Navigation::default();
-            let mut sighting = super::reading::Sighting::default();
-            if let Some(recap) =
-                poll(&window, started + SILENT_WAIT, url, &mut navigation, &mut sighting, started, true).await?
-            {
+            let mut reading = Reading::attended(SILENT_WAIT);
+            if let Polled::Read(recap) = poll(&window, url, &mut navigation, &mut reading).await? {
                 return Ok(recap);
             }
             window.set_title("Teams recap — sign in and open the requested AI summary")?;
             window.show()?;
             window.set_focus()?;
-            poll(&window, tokio::time::Instant::now() + INTERACTIVE_WAIT, url, &mut navigation, &mut sighting, started, true)
-                .await?
-                .ok_or_else(|| anyhow!(
+            reading.wait_until(reading.used() + INTERACTIVE_WAIT);
+            match poll(&window, url, &mut navigation, &mut reading).await? {
+                Polled::Read(recap) => Ok(recap),
+                _ => Err(anyhow!(
                     "Teams did not show an AI summary for this link. Sign in if prompted, then check that the recap's AI summary tab is available."
-                ))
+                )),
+            }
         }
         .await;
         let _ = window.close();
@@ -674,67 +1031,65 @@ pub(crate) mod windows {
             crate::audio::teams_recap_list::windows::list_in(&self.window, since, false).await
         }
 
-        /// Read one recap, giving up on it when it does not open in time. If
-        /// the window is hidden and no recap has opened in it yet, it shows
-        /// itself after [`SILENT_WAIT`], as the list does.
+        /// Read one recap, giving up on it when its time is up. A recap the
+        /// computer slept through starts over.
         pub(crate) async fn read(&mut self, url: &Url) -> std::result::Result<TeamsRecap, MissedRecap> {
             let wait = super::reading::wait_for(self.reads);
             if self.reads == 0 {
                 let _ = self.window.set_title(READING_TITLE);
             }
             self.reads += 1;
-            self.leave_page().await.map_err(MissedRecap::Failed)?;
-            self.window
-                .navigate(url.clone())
-                .map_err(|error| MissedRecap::Failed(error.into()))?;
-            let started = tokio::time::Instant::now();
-            let deadline = started + wait;
-            let mut navigation = navigation::Navigation::default();
-            let mut sighting = super::reading::Sighting::default();
-            let hidden = matches!(self.window.is_visible(), Ok(false));
-            let reveal_at = (hidden && !self.opened_any).then(|| (started + SILENT_WAIT).min(deadline));
-            let mut result =
-                poll(&self.window, reveal_at.unwrap_or(deadline), url, &mut navigation, &mut sighting, started, false).await;
-            if let Some(reveal_at) = reveal_at.filter(|at| *at < deadline) {
-                if matches!(result, Ok(None)) {
-                    if sighting.opened_after().is_none() {
-                        log::info!(
-                            "Teams recap: showing the window, no recap opened in {} s while it was hidden",
-                            (reveal_at - started).as_secs()
-                        );
-                        let _ = self.window.show();
-                    }
-                    result = poll(&self.window, deadline, url, &mut navigation, &mut sighting, started, false).await;
+            loop {
+                if let Some(result) = self.attempt(url, wait).await {
+                    return result;
                 }
+                log::info!("Teams recap: the computer slept, so this recap starts over");
             }
-            if sighting.opened_after().is_some() {
+        }
+
+        /// Open a recap and read it, or `None` if the computer slept meanwhile.
+        /// If the window is hidden and no recap has opened in it yet, it shows
+        /// itself after [`SILENT_WAIT`], as the list does.
+        async fn attempt(&mut self, url: &Url, wait: Duration) -> Option<std::result::Result<TeamsRecap, MissedRecap>> {
+            let leaving = tokio::time::Instant::now();
+            if let Err(error) = self.leave_page().await {
+                return (leaving.elapsed() < SLEPT_GAP).then_some(Err(MissedRecap::Failed(error)));
+            }
+            if let Err(error) = self.window.navigate(url.clone()) {
+                return Some(Err(MissedRecap::Failed(error.into())));
+            }
+            let mut navigation = navigation::Navigation::default();
+            let shows_itself = matches!(self.window.is_visible(), Ok(false)) && !self.opened_any;
+            let mut reading = Reading::unattended(if shows_itself { SILENT_WAIT } else { wait });
+            let mut result = poll(&self.window, url, &mut navigation, &mut reading).await;
+            if shows_itself && matches!(result, Ok(Polled::TimeUp)) {
+                if reading.opened_after().is_none() {
+                    log::info!(
+                        "Teams recap: showing the window, no recap opened in {} s while it was hidden",
+                        reading.used().as_secs()
+                    );
+                    let _ = self.window.show();
+                }
+                reading.wait_until(wait);
+                result = poll(&self.window, url, &mut navigation, &mut reading).await;
+            }
+            if reading.opened_after().is_some() {
                 self.opened_any = true;
             }
             match result {
-                Ok(Some(recap)) => {
+                Ok(Polled::Read(recap)) => {
                     // A recap that was read needs nothing from them, and a
                     // long sync would pile them up over the user's screen.
                     super::super::sharepoint::close_popups(self.window.app_handle());
-                    Ok(recap)
+                    Some(Ok(recap))
                 }
-                Ok(None) => {
-                    match sighting.opened_after() {
-                        Some(after) => log::info!(
-                            "Teams recap: open after {} s, but no AI summary within {} s",
-                            after.as_secs(),
-                            wait.as_secs()
-                        ),
-                        None => match sighting.last_wait() {
-                            Some(place) => log::info!(
-                                "Teams recap: not open within {} s, last waiting on {place}",
-                                wait.as_secs()
-                            ),
-                            None => log::info!("Teams recap: not open within {} s", wait.as_secs()),
-                        },
-                    }
-                    Err(sighting.missed(wait))
+                Ok(Polled::Slept) => None,
+                Ok(Polled::Offline) => Some(Err(MissedRecap::Offline)),
+                Ok(Polled::TimeUp) => {
+                    log::info!("Teams recap: {}", reading.story());
+                    Some(Err(reading.missed()))
                 }
-                Err(error) => Err(MissedRecap::Failed(error)),
+                Err(error) => Some(Err(MissedRecap::Failed(error))),
             }
         }
 

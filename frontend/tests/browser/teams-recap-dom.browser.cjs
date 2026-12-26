@@ -52,19 +52,109 @@ const notes = '<h3>Meeting notes</h3><div role="row"><strong>Planning:</strong> 
 // Teams never opened (failed) by whether any poll said `recap_open` or later.
 test('says the recap is open from its Share button until its notes can be read', async () => {
   const share = '<button data-tid="recap-share-button">Share</button>';
-  for (const [body, status] of [
+  for (const [body, status, step] of [
     ['<div>Loading</div>', 'waiting'],
     ['<button data-tid="recap-share-button" style="display:none">Share</button>', 'waiting'],
-    [share + '<div role="tablist"><button role="tab" aria-selected="true">Recap</button></div>', 'recap_open'],
-    ['<button role="tab" aria-selected="false">AI summary</button>', 'recap_open'],
-    ['<button role="tab" aria-selected="true">AI summary</button><div role="tabpanel">Generating notes</div>', 'recap_open'],
+    [share + '<div role="tablist"><button role="tab" aria-selected="true">Recap</button></div>', 'recap_open', 'no AI summary tab'],
+    ['<button role="tab" aria-selected="false">AI summary</button>', 'recap_open', 'opening the AI summary'],
+    ['<button role="tab" aria-selected="true">AI summary</button><div role="tabpanel">Generating notes</div>', 'recap_open', 'no notes in the AI summary'],
     // A chat Teams restored after sign-in is never taken for the recap.
     [share + '<button role="tab">Chat</button><button role="tab" aria-selected="false">Recap</button>', 'signed_in_chat'],
   ]) {
     const page = await pageWith(body);
-    try { assert.equal((await page.evaluate(script)).status, status, body); }
-    finally { await page.close(); }
+    try {
+      const result = await page.evaluate(script);
+      assert.equal(result.status, status, body);
+      assert.equal(result.step, step, body);
+    } finally { await page.close(); }
   }
+});
+
+// The log says what Teams shows in place of a recap that never opens, in fixed
+// labels: the page's text can hold names and meeting titles.
+test('names what a page without the recap shows, never in its own words', async () => {
+  const recapTab = '<button role="tab" aria-selected="true">Recap</button>';
+  for (const [body, signs] of [
+    ['<div>Loading</div>', []],
+    ['<div>You don&rsquo;t have access to Budget with Alex. Request access</div>', ['no access']],
+    ["<div>This recap isn't available. Something went wrong with Budget.</div>", ['not available', 'error']],
+    [recapTab + '<div>Switch organization to open Budget</div>', ['other organization', 'recap tab']],
+  ]) {
+    const page = await pageWith(body);
+    try {
+      const result = await page.evaluate(script);
+      assert.equal(result.status, 'waiting', body);
+      assert.deepEqual(result.signs, signs, body);
+      assert.ok(!/Budget|Alex/.test(JSON.stringify(result)), body);
+    } finally { await page.close(); }
+  }
+});
+
+// A pane that draws only the notes in view, so every one of them has to be
+// scrolled past. `jumps` moves it back up, each time it reaches its end or twice
+// halfway. `lateMs` is how long it takes to draw the notes of a new view.
+function longRecap({ notes: count, jumps = 'never', lateMs = 0 }) {
+  return `<button role="tab" aria-selected="true">AI summary</button>
+    <div role="tabpanel"><div id="pane" style="height:300px;overflow-y:auto">
+      <h3>Meeting notes</h3><div id="notes" style="position:relative;height:${count * 60}px"></div>
+      <h3>Follow-up tasks</h3><ul><li>Send the plan: Alex</li></ul>
+    </div></div>
+    <script>
+      const pane = document.getElementById('pane'), notes = document.getElementById('notes');
+      const draw = () => {
+        const first = Math.max(0, Math.floor((pane.scrollTop - 100) / 60));
+        notes.innerHTML = Array.from({ length: 9 }, (_, i) => first + i).filter(i => i < ${count})
+          .map(i => '<div role="row" style="position:absolute;top:' + i * 60 + 'px">Topic ' + (i + 1) + ': detail</div>').join('');
+      };
+      draw();
+      let due, halfway = 0;
+      pane.addEventListener('scroll', () => {
+        if (!${lateMs}) draw();
+        else due ??= setTimeout(() => { due = undefined; draw(); }, ${lateMs});
+        const atEnd = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 2;
+        if ('${jumps}' === 'end' && atEnd) setTimeout(() => { pane.scrollTop -= 500; });
+        if ('${jumps}' === 'halfway' && pane.scrollTop > pane.scrollHeight / 2 && halfway++ < 2)
+          setTimeout(() => { pane.scrollTop = 0; });
+      });
+    </script>`;
+}
+async function sweep(page, polls) {
+  for (let poll = 1; poll <= polls; poll++) {
+    const result = await page.evaluate(script);
+    if (result.status === 'ready') return { ...result, polls: poll };
+    assert.match(result.status, /^(collecting_recap|waiting_tasks)$/);
+    await page.waitForTimeout(40);
+  }
+  assert.fail(`not read after ${polls} polls`);
+}
+const topics = count => Array.from({ length: count }, (_, i) => `- **Topic ${i + 1}:** detail`);
+test('reads a long recap to its end and says how far it scrolled', async () => {
+  const page = await pageWith(longRecap({ notes: 120 }));
+  try {
+    const result = await sweep(page, 60);
+    assert.deepEqual(result.notes, topics(120));
+    assert.deepEqual(result.tasks, ['- [ ] **Send the plan:** Alex']);
+    assert.equal(result.sweep.notes, 120);
+    assert.equal(result.sweep.gaps, 0);
+    assert.equal(result.sweep.pane, 300);
+    // 75% of the pane a step, and a few polls to see the notes stay the same.
+    assert.ok(result.sweep.steps >= 30 && result.polls <= result.sweep.steps + 5, JSON.stringify([result.sweep, result.polls]));
+  } finally { await page.close(); }
+});
+test('waits for notes that are drawn late instead of scrolling past them', async () => {
+  const page = await pageWith(longRecap({ notes: 60, lateMs: 100 }));
+  try { assert.deepEqual((await sweep(page, 120)).notes, topics(60)); }
+  finally { await page.close(); }
+});
+test('reads on to the end when the pane jumps back up halfway', async () => {
+  const page = await pageWith(longRecap({ notes: 60, jumps: 'halfway' }));
+  try { assert.deepEqual((await sweep(page, 80)).notes, topics(60)); }
+  finally { await page.close(); }
+});
+test('ends on a pane that keeps jumping back up from its end', async () => {
+  const page = await pageWith(longRecap({ notes: 40, jumps: 'end' }));
+  try { assert.deepEqual((await sweep(page, 40)).notes, topics(40)); }
+  finally { await page.close(); }
 });
 
 // A read that waits says where, for the log: host and path only, ids masked,

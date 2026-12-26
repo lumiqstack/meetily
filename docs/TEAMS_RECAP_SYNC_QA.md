@@ -14,7 +14,7 @@ Use this checklist on Windows, signed in to Teams in Meetily's recap window (the
 
 - No vault saved: `Sync Teams recaps` and `Check recap list` are disabled, with the note `Set an Obsidian vault first.`
 - macOS or Linux build: both buttons are disabled, with the note `Available on Windows.`
-- `Start from` is visible until the first sync completes and is hidden after it. Leaving it empty means the last 30 days.
+- Until the first sync completes, the date field reads `Start from`, and leaving it empty means the last 30 days. After it, the field reads `Look back to` and is empty.
 
 ## List Check
 
@@ -34,14 +34,14 @@ Use this checklist on Windows, signed in to Teams in Meetily's recap window (the
 ## First Sync
 
 - Set `Start from` to 14 days back and press `Sync Teams recaps`. Progress shows done and total counts with the current title.
-- One Teams window reads the list and then every recap. If Teams asks you to pick your account in it, pick yours. Nothing else in the window needs a click. While it reads recaps its title is `Teams recaps — Meetily is reading them. Leave this window open.` The log has a `Teams recap extracted after N s` line for each recap read, well under 60 s each.
+- One Teams window reads the list and then every recap. If Teams asks you to pick your account in it, pick yours. Nothing else in the window needs a click. While it reads recaps its title is `Teams recaps — Meetily is reading them. Leave this window open.` The log has a line for each recap read: `Teams recap extracted after N s: notes=N, tasks=N, gaps=N, N steps down N px in a N px pane`. Most take well under 60 s, and a long one a minute or more for every 40 steps. `gaps` counts the views it scrolled on from although they had not filled with notes. Above 0, compare the recap with Teams: something else may stand there, or notes may be missing.
 - When the sync ends, also when it fails, its Teams window closes, and so does every window Teams opened from it. If there were any, the log has `Closing N window(s) that Teams opened`.
-- A recap Teams does not open in time logs `Teams recap: not open within N s, last waiting on <host and path>, <visible or hidden>, <focused or not focused>, N frames`. A hidden window in which no recap has opened shows itself 25 s into a read, with `Teams recap: showing the window`.
+- A recap Teams does not open in time logs `Teams recap: not open within N s, last waiting on <host and path>, <visible or hidden>, <focused or not focused>, N frames`. When the page says why, `shows:` names it in fixed words, such as `no access`, `not available` or `other organization`. A hidden window in which no recap has opened shows itself 25 s into a read, with `Teams recap: showing the window`.
 - The vault holds one note per meeting in `Meetings`, with `meeting_id` in its front matter and an `Open original Teams recap` link at the end of the summary. Each note is named `YYYY-MM-DD Title.md` by the day the meeting took place, including recaps whose link names no recording. No note carries the sync's own date unless a meeting took place that day.
 - Each new meeting appears in Meetily without a restart, with the recap as its summary and no transcript.
 - Two occurrences of a recurring meeting are two meetings and two notes, each with its own date.
 - A row with no recap link counts as not ready and creates nothing.
-- The last sync date updates, and `Start from` disappears.
+- The last sync date updates, and `Start from` becomes an empty `Look back to`.
 - A sync that reads no recap at all (every row not ready or failed) leaves the last sync date and `Start from` as they were.
 
 ## Repeat Sync
@@ -50,7 +50,15 @@ Use this checklist on Windows, signed in to Teams in Meetily's recap window (the
 - The log's `Sign-in window open after N ms` line says how much of that time went to waiting for the last sync's browser to exit. A browser that still runs after 15 s is ended, and the log has `The last sign-in browser still runs`.
 - A second press while a sync runs is not possible: the buttons are disabled. A second call reports `A Teams recap sync is already running.`
 - Quit Meetily in the middle of a sync, relaunch and sync again: no duplicates, and the recaps not reached the first time are imported.
+- Let the laptop sleep in the middle of a sync, for longer than a minute, and wake it. The sync goes on by itself: the log has `Teams recap: the computer slept, so this recap starts over`, and that recap is read, not failed.
+- A recap that took more than a minute to read in an older build counted as not ready on every sync. It is now read. If its notes are still not all read 10 minutes after they show, or nothing new was read for 2 minutes, it counts as failed, and the log says how far the reading got: `Teams recap: notes shown after N s, but not all read within N s`.
 - A recap-only meeting that an older build dated by its import moves to the meeting's date on the next sync. It counts as updated, the log has `Recap meeting <id> moved from <old> to its listed start <new>`, and its note is renamed with no copy left under the old name. The sync after that counts it as unchanged.
+
+## Look Back
+
+- Set `Look back to` to a date 4 weeks ago and press `Check recap list`: the line counts the recaps since that date, most of them already synced.
+- Press `Sync Teams recaps`: recaps that earlier syncs missed since that date are imported, and the ones already synced are not opened again. The field is empty afterwards.
+- A date inside the usual window (7 days before the last sync) changes nothing.
 
 ## Recap Changed In Teams
 
@@ -66,10 +74,11 @@ Use this checklist on Windows, signed in to Teams in Meetily's recap window (the
 
 ## Failures
 
-- Turn off the network during a sync: the recaps it reaches fail after one more read at the end, since Teams cannot open them, and none of them is written. A failure toast names the first failed recap. Sync again with the network back: they import, and the others stay unchanged.
+- Turn off the network during a sync for 4 minutes, then turn it on: the sync waits on the recap it had reached, loading its link again every 10 seconds, and then goes on. Only the recap that was open when the network went may count as not ready or failed, and the next sync reads it.
+- A recap without a connection for 5 minutes logs `no connection`, and is tried once more after the others. After 3 of them in a row the sync ends with `Teams recap sync stopped: no connection to Teams` and says how many recaps were not read. The last sync date stays as it was. Sync again with the network back: they import, and the others stay unchanged.
 - A Teams window that does not open is tried 3 times. Each failed try logs `The sign-in window did not open (try N of 3)` with the reason. When all 3 fail, the toast includes `Meetily could not open its sign-in window` and nothing is imported. When the cause is gone, the next sync works without a restart.
 - Point the vault at a missing folder and press `Sync Teams recaps`: the sync refuses before reading Teams, with the same message as the link import.
-- A recap with no AI notes yet counts as not ready on every sync until Teams finishes it, then counts as new. No window appears for it. It takes a minute, or 3 if it is the sync's first recap, and the log shows `Teams recap: open after N s, but no AI summary within N s`.
+- A recap with no AI notes yet counts as not ready on every sync until Teams finishes it, then counts as new. No window appears for it. It takes about 2 minutes, or 3 if it is the sync's first recap, and the log shows `Teams recap: open after N s, but no AI summary within N s`, with what is missing, such as `no AI summary tab`.
 - Delete an imported meeting in Meetily and sync: an unchanged recap stays skipped and does not bring the meeting back.
 
 ## Privacy And Diagnostics

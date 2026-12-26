@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { describeLastListing, describeSyncReport, type LastListingView } from '../../src/components/TeamsRecapSync';
 
 const base = {
-  scanned: 0, new: 0, updated: 0, skipped: 0, kept: 0, notReady: 0, failed: [], possibleDuplicates: [], meetingsFolder: 'V/Meetings',
+  scanned: 0, new: 0, updated: 0, skipped: 0, kept: 0, notReady: 0, failed: [], unread: 0, possibleDuplicates: [], meetingsFolder: 'V/Meetings',
 };
 
 describe('describeSyncReport', () => {
@@ -25,6 +25,12 @@ describe('describeSyncReport', () => {
   test('counts the recaps kept without opening as unchanged', () => {
     expect(describeSyncReport({ ...base, scanned: 30, new: 2, skipped: 3, kept: 25 })).toBe(
       '30 scanned: 2 new, 0 updated, 28 unchanged.'
+    );
+  });
+
+  test('counts the recaps a lost connection left unread', () => {
+    expect(describeSyncReport({ ...base, scanned: 55, new: 1, updated: 2, skipped: 1, kept: 26, notReady: 4, unread: 21 })).toBe(
+      '55 scanned: 1 new, 2 updated, 27 unchanged, 4 not ready yet, 21 not read.'
     );
   });
 
