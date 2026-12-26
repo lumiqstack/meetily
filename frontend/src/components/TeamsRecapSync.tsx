@@ -37,6 +37,7 @@ interface RecapSyncReport {
   kept: number;
   notReady: number;
   failed: { title: string; error: string }[];
+  unread: number;
   possibleDuplicates: string[];
   meetingsFolder: string;
 }
@@ -63,6 +64,7 @@ export function describeSyncReport(report: RecapSyncReport): string {
   ];
   if (report.notReady > 0) parts.push(`${report.notReady} not ready yet`);
   if (report.failed.length > 0) parts.push(`${report.failed.length} failed`);
+  if (report.unread > 0) parts.push(`${report.unread} not read`);
   const counts = `${report.scanned} scanned: ${parts.join(', ')}.`;
   if (report.possibleDuplicates.length === 0) return counts;
   const [first, ...others] = report.possibleDuplicates;
@@ -157,7 +159,11 @@ export function TeamsRecapSync({ vaultConfigured }: { vaultConfigured: boolean }
     try {
       const report = await invoke<RecapSyncReport>('sync_teams_recaps_command');
       const description = describeSyncReport(report);
-      if (report.failed.length > 0) {
+      if (report.unread > 0) {
+        toast.warning('Teams recap sync stopped: no connection to Teams', {
+          description: `${description} Sync again when you are online.`,
+        });
+      } else if (report.failed.length > 0) {
         toast.warning('Teams recap sync finished with failures', {
           description: `${description} First failure: ${report.failed[0].title}: ${report.failed[0].error}`,
         });
@@ -208,19 +214,22 @@ export function TeamsRecapSync({ vaultConfigured }: { vaultConfigured: boolean }
         vault, attaching each to the meeting that already holds its recording. Last sync: {lastSync}
         {state && state.knownRecaps > 0 ? ` · ${state.knownRecaps} recaps known` : ''}.
       </div>
-      {!state?.lastSyncDate && (
-        <label className="flex items-center gap-2 text-sm text-gray-900">
-          <span>Start from</span>
-          <input
-            type="date"
-            value={sinceDate}
-            onChange={(event) => setSinceDate(event.target.value)}
-            onBlur={handleSinceDateBlur}
-            className="rounded-md border border-gray-300 bg-white px-2 py-1 text-sm text-gray-900"
-          />
-          <span className="text-xs text-gray-600">Leave empty for the last 30 days.</span>
-        </label>
-      )}
+      <label className="flex flex-wrap items-center gap-2 text-sm text-gray-900">
+        <span>{state?.lastSyncDate ? 'Look back to' : 'Start from'}</span>
+        <input
+          type="date"
+          value={sinceDate}
+          onChange={(event) => setSinceDate(event.target.value)}
+          onBlur={handleSinceDateBlur}
+          disabled={busy}
+          className="rounded-md border border-gray-300 bg-white px-2 py-1 text-sm text-gray-900 disabled:opacity-60"
+        />
+        <span className="text-xs text-gray-600">
+          {state?.lastSyncDate
+            ? 'Optional. The next sync also reads the recaps it missed since this date.'
+            : 'Leave empty for the last 30 days.'}
+        </span>
+      </label>
       <div className="flex flex-wrap items-center gap-3">
         <button
           onClick={handleSync}

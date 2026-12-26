@@ -61,6 +61,10 @@ pub struct TeamsRecapSyncState {
     /// RFC 3339 start time of the last completed sync.
     #[serde(default)]
     pub last_sync_date: Option<String>,
+    /// `YYYY-MM-DD` the next sync reaches back to, for recaps that earlier
+    /// syncs missed. A completed sync clears it.
+    #[serde(default)]
+    pub look_back_to: Option<String>,
     /// Identity key -> what was written for it.
     #[serde(default)]
     pub imported: HashMap<String, ImportedRecap>,
@@ -70,6 +74,8 @@ pub struct TeamsRecapSyncState {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamsRecapSyncStateView {
+    /// The date chosen for the next sync: where the first one starts, or how
+    /// far a later one looks back.
     pub since_date: Option<String>,
     pub last_sync_date: Option<String>,
     pub known_recaps: usize,
@@ -195,6 +201,8 @@ pub struct RecapSyncReport {
     pub kept: usize,
     pub not_ready: usize,
     pub failed: Vec<RecapSyncFailure>,
+    /// Recaps left for the next sync because the connection to Teams was lost.
+    pub unread: usize,
     /// Titles of recaps imported as their own meeting although a live
     /// recording overlaps them in time without being confirmed as the same.
     pub possible_duplicates: Vec<String>,
@@ -221,6 +229,9 @@ enum Outcome {
     /// Teams did not open the recap in time. The sync tries it once more after
     /// the others, then counts it failed with this message.
     NotOpened(String),
+    /// The recap's page did not load. Tried once more too, unless the sync ends
+    /// for lack of a connection.
+    Offline(String),
     Failed(String),
 }
 
@@ -234,6 +245,7 @@ impl Outcome {
             Outcome::Kept => "kept, not opened",
             Outcome::NotReady => "not ready",
             Outcome::NotOpened(_) => "not open",
+            Outcome::Offline(_) => "no connection",
             Outcome::Failed(_) => "failed",
         }
     }
@@ -310,19 +322,39 @@ fn parse_since_date(value: &str) -> Result<NaiveDate> {
 }
 
 /// Where this sync starts reading: the previous sync's start minus the
-/// overlap, else the chosen since date, else the default backfill.
+/// overlap, or the look-back date if that is earlier. The first sync starts
+/// at the chosen since date, else at the default backfill.
 fn scan_window_start(state: &TeamsRecapSyncState, now: DateTime<Utc>) -> DateTime<Utc> {
+    let midnight = |date: &Option<String>| {
+        let date = parse_since_date(date.as_deref()?).ok()?;
+        Some(date.and_hms_opt(0, 0, 0).expect("midnight exists").and_utc())
+    };
     if let Some(last) = state
         .last_sync_date
         .as_deref()
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
     {
-        return last.with_timezone(&Utc) - Duration::days(OVERLAP_DAYS);
+        let overlap = last.with_timezone(&Utc) - Duration::days(OVERLAP_DAYS);
+        return midnight(&state.look_back_to).map_or(overlap, |date| date.min(overlap));
     }
-    if let Some(date) = state.since_date.as_deref().and_then(|value| parse_since_date(value).ok()) {
-        return date.and_hms_opt(0, 0, 0).expect("midnight exists").and_utc();
+    midnight(&state.since_date).unwrap_or(now - Duration::days(DEFAULT_BACKFILL_DAYS))
+}
+
+impl TeamsRecapSyncState {
+    /// The date the user chose for the next sync.
+    fn chosen_date(&mut self) -> &mut Option<String> {
+        if self.last_sync_date.is_some() {
+            &mut self.look_back_to
+        } else {
+            &mut self.since_date
+        }
     }
-    now - Duration::days(DEFAULT_BACKFILL_DAYS)
+
+    /// A sync that started at `started_at` read its whole window.
+    fn complete(&mut self, started_at: DateTime<Utc>) {
+        self.last_sync_date = Some(started_at.to_rfc3339());
+        self.look_back_to = None;
+    }
 }
 
 fn content_hash(markdown: &str) -> String {
@@ -347,13 +379,14 @@ fn keeps_unopened(held: Option<&ImportedRecap>, listed_start: Option<&str>, need
 }
 
 /// A recap Teams opened without an AI summary may still be in the works, so it
-/// stays unrecorded and the next sync retries it. One Teams did not open gets
+/// stays unrecorded and the next sync retries it. One that did not open gets
 /// another read this sync. Any other miss failed, and the report says why.
 fn missed_outcome(missed: crate::audio::teams_recap::MissedRecap) -> Outcome {
     use crate::audio::teams_recap::MissedRecap;
     match missed {
         MissedRecap::NoSummary => Outcome::NotReady,
         missed @ MissedRecap::NotOpened { .. } => Outcome::NotOpened(missed.to_string()),
+        missed @ MissedRecap::Offline => Outcome::Offline(missed.to_string()),
         missed => Outcome::Failed(missed.to_string()),
     }
 }
@@ -483,9 +516,25 @@ impl<R: Runtime> RecapImporter for WindowImporter<'_, R> {
     }
 }
 
-/// Import every candidate in order, then once more each one Teams did not
-/// open. On 2026-11-07 the first 7 recaps of a sync never opened and the 23
-/// after them all did.
+/// A sync ends when this many recaps in a row found no connection, after a
+/// quarter of an hour. One alone may have a link that never loads, which must
+/// not keep the ones after it from being read.
+const OFFLINE_IN_A_ROW: usize = 3;
+
+/// How many recaps in a row found no connection, counting this one.
+fn offline_in_a_row(before: usize, outcome: &Outcome) -> usize {
+    match outcome {
+        Outcome::Offline(_) => before + 1,
+        // Not opened, so it says nothing about the connection.
+        Outcome::Kept => before,
+        _ => 0,
+    }
+}
+
+/// Import every candidate in order, then once more each one that did not open.
+/// On 2026-11-07 the first 7 recaps of a sync never opened and the 23 after
+/// them all did. Without a connection it stops, and the recaps that have no
+/// outcome yet count as unread.
 async fn import_all(
     candidates: &[RecapCandidate],
     importer: &mut impl RecapImporter,
@@ -493,13 +542,19 @@ async fn import_all(
 ) {
     let total = candidates.len();
     let mut settled = 0;
+    let mut offline = 0;
     let mut not_opened = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
         importer.starting(settled, total, candidate);
         info!("[recap-sync] recap {}/{total}", index + 1);
         let outcome = importer.import(candidate).await;
         info!("[recap-sync] recap {}/{total}: {}", index + 1, outcome.label());
-        if matches!(outcome, Outcome::NotOpened(_)) {
+        offline = offline_in_a_row(offline, &outcome);
+        if offline == OFFLINE_IN_A_ROW {
+            report.unread = total - settled;
+            return;
+        }
+        if matches!(outcome, Outcome::NotOpened(_) | Outcome::Offline(_)) {
             not_opened.push(candidate);
         } else {
             settled += 1;
@@ -512,6 +567,11 @@ async fn import_all(
         info!("[recap-sync] retry {}/{retries}", index + 1);
         let outcome = importer.import(candidate).await;
         info!("[recap-sync] retry {}/{retries}: {}", index + 1, outcome.label());
+        offline = offline_in_a_row(offline, &outcome);
+        if offline == OFFLINE_IN_A_ROW {
+            report.unread = total - settled;
+            return;
+        }
         settled += 1;
         report.tally(&candidate.title, outcome);
     }
@@ -551,7 +611,7 @@ impl RecapSyncReport {
             Outcome::Skipped => self.skipped += 1,
             Outcome::Kept => self.kept += 1,
             Outcome::NotReady => self.not_ready += 1,
-            Outcome::NotOpened(error) | Outcome::Failed(error) => {
+            Outcome::NotOpened(error) | Outcome::Offline(error) | Outcome::Failed(error) => {
                 warn!("[recap-sync] {title}: {error}");
                 self.failed.push(RecapSyncFailure { title: title.to_owned(), error });
             }
@@ -608,20 +668,23 @@ pub async fn sync_recaps<R: Runtime>(app: &AppHandle<R>) -> Result<RecapSyncRepo
     drop(reader);
     let _ = app.emit(PROGRESS_EVENT, SyncProgress { done: total, total, current_title: "" });
 
-    if !read_any_recap(&report) {
+    if report.unread > 0 {
+        info!("[recap-sync] no connection to Teams, so the sync ends and the scan window stays where it was");
+    } else if !read_any_recap(&report) {
         info!("[recap-sync] no recap was read, so the scan window stays where it was");
-    } else if let Err(e) = update_state(app, |state| state.last_sync_date = Some(started_at.to_rfc3339())) {
+    } else if let Err(e) = update_state(app, |state| state.complete(started_at)) {
         warn!("[recap-sync] could not persist last sync date: {e}");
     }
     info!(
-        "[recap-sync] scanned {} new {} updated {} skipped {} kept {} not ready {} failed {}",
+        "[recap-sync] scanned {} new {} updated {} skipped {} kept {} not ready {} failed {} unread {}",
         report.scanned,
         report.new,
         report.updated,
         report.skipped,
         report.kept,
         report.not_ready,
-        report.failed.len()
+        report.failed.len(),
+        report.unread
     );
     Ok(report)
 }
@@ -639,10 +702,10 @@ pub async fn sync_teams_recaps_command<R: Runtime>(app: AppHandle<R>) -> Result<
 pub async fn get_teams_recap_sync_state_command<R: Runtime>(
     app: AppHandle<R>,
 ) -> Result<TeamsRecapSyncStateView, String> {
-    let state = load_state(&app);
+    let mut state = load_state(&app);
     let last_listing = load_last_listing(&app).map(|last| last.view(&state.imported));
     Ok(TeamsRecapSyncStateView {
-        since_date: state.since_date,
+        since_date: state.chosen_date().take(),
         last_sync_date: state.last_sync_date,
         known_recaps: state.imported.len(),
         available: sync_available(),
@@ -659,7 +722,7 @@ pub async fn set_teams_recap_sync_prefs_command<R: Runtime>(
         Some(value) => Some(parse_since_date(value).map_err(|e| e.to_string())?.to_string()),
         None => None,
     };
-    update_state(&app, |state| state.since_date = since_date).map_err(|e| e.to_string())
+    update_state(&app, |state| *state.chosen_date() = since_date).map_err(|e| e.to_string())
 }
 
 /// The raw candidate list, without importing anything. For checking the
@@ -749,6 +812,36 @@ mod tests {
     }
 
     #[test]
+    fn a_look_back_date_widens_the_next_sync_and_only_that_one() {
+        let now = at("2026-12-26T10:00:00Z");
+        let mut state = TeamsRecapSyncState {
+            since_date: Some("2026-10-09".into()),
+            last_sync_date: Some("2026-12-24T21:26:04+00:00".into()),
+            ..Default::default()
+        };
+        // Where the first sync started says nothing about the next one.
+        assert_eq!(*state.chosen_date(), None);
+        *state.chosen_date() = Some("2026-12-01".into());
+        assert_eq!(state.since_date.as_deref(), Some("2026-10-09"));
+        assert_eq!(scan_window_start(&state, now), at("2026-12-01T00:00:00Z"));
+        // It never narrows the window.
+        *state.chosen_date() = Some("2026-12-23".into());
+        assert_eq!(scan_window_start(&state, now), at("2026-12-17T21:26:04Z"));
+
+        *state.chosen_date() = Some("2026-12-01".into());
+        state.complete(now);
+        assert_eq!(scan_window_start(&state, now), at("2026-12-19T10:00:00Z"));
+    }
+
+    #[test]
+    fn the_first_syncs_date_is_the_one_it_starts_from() {
+        let mut state = TeamsRecapSyncState::default();
+        *state.chosen_date() = Some("2026-12-01".into());
+        assert_eq!(scan_window_start(&state, at("2026-12-26T10:00:00Z")), at("2026-12-01T00:00:00Z"));
+        assert_eq!(state.look_back_to, None);
+    }
+
+    #[test]
     fn since_date_must_be_a_calendar_date() {
         assert_eq!(parse_since_date(" 2026-02-28 ").unwrap().to_string(), "2026-02-28");
         assert!(parse_since_date("2026-02-30").is_err());
@@ -800,6 +893,15 @@ mod tests {
         assert_eq!(
             missed_outcome(MissedRecap::NotOpened { waited: std::time::Duration::from_secs(60) }),
             Outcome::NotOpened("Teams did not open this recap within 60 seconds.".into())
+        );
+        // On 2026-12-23 a sync called 7 recaps "not ready" whose notes showed.
+        assert_eq!(
+            missed_outcome(MissedRecap::Unfinished { waited: std::time::Duration::from_secs(600) }),
+            Outcome::Failed("Teams showed this recap, but Meetily had not read all of it after 600 seconds.".into())
+        );
+        assert_eq!(
+            missed_outcome(MissedRecap::Offline),
+            Outcome::Offline("The page of this recap did not load. Check the connection to Teams.".into())
         );
         assert_eq!(
             missed_outcome(MissedRecap::Failed(anyhow!("Teams stayed on its app-choice page."))),
@@ -911,6 +1013,69 @@ mod tests {
         assert_eq!(report.failed.len(), 1, "a recap counts once, by its second read");
         assert_eq!(report.failed[0].title, "C");
         assert_eq!(report.failed[0].error, "Teams did not open this recap within 60 seconds.");
+        assert_eq!(report.unread, 0);
+    }
+
+    /// Imports the titles in order with their scripted outcomes. Returns the
+    /// report and the titles in the order they were read.
+    async fn sync_of<const N: usize>(titles: [(&'static str, Vec<Outcome>); N]) -> (RecapSyncReport, String) {
+        let candidates: Vec<_> = titles.iter().map(|(title, _)| candidate(title)).collect();
+        let mut importer = Scripted { outcomes: titles.into_iter().collect(), ..Default::default() };
+        let mut report = RecapSyncReport::default();
+        import_all(&candidates, &mut importer, &mut report).await;
+        (report, importer.reads.join(" "))
+    }
+
+    fn new() -> Outcome {
+        Outcome::New { possible_duplicate: false }
+    }
+
+    fn offline() -> Outcome {
+        Outcome::Offline("The page of this recap did not load.".into())
+    }
+
+    #[tokio::test]
+    async fn a_sync_without_a_connection_stops_and_counts_what_it_left_unread() {
+        // On 2026-12-25 the laptop woke without a connection in the middle of a
+        // sync, and each recap it came to failed in turn.
+        let (report, reads) = sync_of([
+            ("A", vec![new()]),
+            ("B", vec![offline()]),
+            ("C", vec![offline()]),
+            ("D", vec![Outcome::Kept]),
+            ("E", vec![offline()]),
+            ("F", vec![]),
+        ])
+        .await;
+        assert_eq!(reads, "A B C D E");
+        assert_eq!((report.new, report.kept, report.failed.len()), (1, 1, 0));
+        assert_eq!(report.unread, 4, "B and C were due another read, E and F had none");
+
+        // The same while it reads the unopened ones once more.
+        let (report, reads) = sync_of([
+            ("A", vec![offline(), offline()]),
+            ("B", vec![offline(), offline()]),
+            ("C", vec![new()]),
+            ("D", vec![offline(), offline()]),
+        ])
+        .await;
+        assert_eq!(reads, "A B C D A B");
+        assert_eq!((report.new, report.failed.len(), report.unread), (1, 1, 2), "A had its second read");
+    }
+
+    #[tokio::test]
+    async fn a_link_that_never_loads_does_not_keep_the_other_recaps_from_being_read() {
+        let (report, reads) = sync_of([
+            ("A", vec![new()]),
+            ("B", vec![offline(), offline()]),
+            ("C", vec![new()]),
+            ("D", vec![offline(), new()]),
+            ("E", vec![new()]),
+        ])
+        .await;
+        assert_eq!(reads, "A B C D E B D");
+        assert_eq!((report.new, report.failed.len(), report.unread), (4, 1, 0));
+        assert_eq!(report.failed[0].title, "B");
     }
 
     fn recap_link(file: &str) -> String {
