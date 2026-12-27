@@ -128,7 +128,8 @@ script stops and prints the folder if it is needed.
 
    `VERDICT: PASS` means the old database is back. The database it replaced is
    kept in a `...-before-restore` folder beside the other backups, and the
-   summary prints the command that puts it back.
+   summary prints the options that put it back. After undoing a restore, start
+   the newer build instead.
 
    `SCRIPT ERROR` with `DO NOT START MEETILY`: leave Meetily closed and STOP.
    The summary names the folder that holds the complete current database.

@@ -102,6 +102,7 @@ $hashFile = 'SHA256SUMS.txt'
 # or restored. A stale one must still be moved away with the database it indexes.
 $dbDataFiles = @($dbName, "$dbName-wal", "$dbName-journal")
 $dbAllFiles = $dbDataFiles + "$dbName-shm"
+$dbLast = @($dbAllFiles | Where-Object { $_ -ne $dbName }) + $dbName
 
 function Get-Sha([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
 
@@ -150,20 +151,26 @@ function Test-BackupHashes([string]$folder, [string]$sums, [string]$typed) {
     }
 }
 
+function Get-DataDirProblem {
+    # Meetily can keep its data elsewhere, perhaps leaving an unused database in
+    # the default folder. Returns what to pass instead, or nothing.
+    if ($dataDirGiven) { return }
+    $active = $env:MEETILY_DATA_DIR
+    $pointer = Join-Path $DataDir 'storage.json'
+    if (-not $active -and (Test-Path -LiteralPath $pointer)) {
+        $active = (Get-Content -LiteralPath $pointer -Raw | ConvertFrom-Json).data_root
+    }
+    if ($active -and [IO.Path]::GetFullPath($active).TrimEnd('\', '/') -ne [IO.Path]::GetFullPath($DataDir).TrimEnd('\', '/')) {
+        return "Meetily keeps its data in $active; rerun with -DataDir $(Quote $active)"
+    }
+}
+
+# A path as a PowerShell argument the user can paste.
+function Quote([string]$path) { "'$($path.Replace("'", "''"))'" }
+
 function Get-DbUseProblem {
     # Returns why the live database must not be replaced now, or nothing.
     if (Get-Process meetily -ErrorAction SilentlyContinue) { return 'Meetily is open; close it and rerun' }
-    # Meetily can keep its data elsewhere, leaving an unused database in the default folder.
-    if (-not $dataDirGiven) {
-        $active = $env:MEETILY_DATA_DIR
-        $pointer = Join-Path $DataDir 'storage.json'
-        if (-not $active -and (Test-Path -LiteralPath $pointer)) {
-            $active = (Get-Content -LiteralPath $pointer -Raw | ConvertFrom-Json).data_root
-        }
-        if ($active -and [IO.Path]::GetFullPath($active).TrimEnd('\', '/') -ne [IO.Path]::GetFullPath($DataDir).TrimEnd('\', '/')) {
-            return "Meetily keeps its data in $active; rerun with -DataDir '$active'"
-        }
-    }
     foreach ($name in $dbAllFiles) {
         $file = Get-Item -LiteralPath (Join-Path $DataDir $name) -Force -ErrorAction SilentlyContinue
         if (-not $file) { continue }
@@ -283,9 +290,10 @@ function Restore-Backup {
         try { $now = Read-Db (Join-Path $peek $dbName) } catch { }
         Say "Applied migrations (current): $(if ($now) { "$(@($now.rows).Count), newest $(@($now.rows)[-1].version)" } else { 'could not be read' })"
         $kept = Read-MeetingIds $staged
+        if (-not $kept) { Finish 'STOP' "the backup's meetings could not be read; nothing was changed" }
         $current = Read-MeetingIds (Join-Path $peek $dbName)
         Remove-Item -LiteralPath $peek -Recurse -Force
-        $missing = if ($kept -and $current) {
+        $missing = if ($current) {
             $keptIds = [System.Collections.Generic.HashSet[string]]::new([string[]]@($kept.ids))
             "$(@($current.ids | Where-Object { -not $keptIds.Contains($_) }).Count) of $(@($current.ids).Count) current meeting(s)"
         } else { 'could not be counted' }
@@ -304,6 +312,7 @@ function Restore-Backup {
             try { $held.Add([IO.File]::Open($path, 'Open', 'Read', 'Read, Delete')) }
             catch { Finish 'STOP' "$name is in use by another program; nothing was changed" }
         }
+        foreach ($name in $restored.Keys) { $held.Add([IO.File]::Open((Join-Path $work $name), 'Open', 'Read', 'Read, Delete')) }
         $saved = Join-Path $BackupRoot "$stamp-before-restore"
         New-Item -ItemType Directory -Path $saved | Out-Null
         try {
@@ -327,7 +336,8 @@ function Restore-Backup {
                 $path = Join-Path $DataDir $name
                 if (Test-Path -LiteralPath $path) { Move-Item -LiteralPath $path -Destination $old }
             }
-            foreach ($name in $restored.Keys) { Move-Item -LiteralPath (Join-Path $work $name) -Destination $DataDir }
+            # The database itself goes last, so it is never there without its -wal.
+            foreach ($name in $dbLast | Where-Object { $restored[$_] }) { Move-Item -LiteralPath (Join-Path $work $name) -Destination $DataDir }
             foreach ($name in $restored.Keys) {
                 if ((Get-Sha (Join-Path $DataDir $name)) -ne $restored[$name]) { throw "restored $name does not match the backup" }
             }
@@ -335,12 +345,18 @@ function Restore-Backup {
             $reason = $_.Exception.Message
             $failed = @()
             # Only files whose original is safely in $old, or that had no original, are ours to remove.
-            foreach ($name in $dbAllFiles) {
+            $undone = Join-Path $work 'undone'
+            New-Item -ItemType Directory -Path $undone -Force | Out-Null
+            foreach ($name in $dbLast) {
                 $path = Join-Path $DataDir $name
                 $original = Join-Path $old $name
+                $hasOriginal = Test-Path -LiteralPath $original
                 try {
-                    if (Test-Path -LiteralPath $original) { Move-Item -LiteralPath $original -Destination $path -Force }
-                    elseif ((Test-Path -LiteralPath $path) -and -not (Test-Path -LiteralPath (Join-Path $saved $name))) { Remove-Item -LiteralPath $path -Force }
+                    # Held files can be moved but not overwritten, so move the restored one away first.
+                    if ((Test-Path -LiteralPath $path) -and ($hasOriginal -or -not (Test-Path -LiteralPath (Join-Path $saved $name)))) {
+                        Move-Item -LiteralPath $path -Destination $undone
+                    }
+                    if ($hasOriginal) { Move-Item -LiteralPath $original -Destination $path }
                 } catch { $failed += "${name}: $($_.Exception.Message)" }
             }
             if ($failed) {
@@ -352,8 +368,10 @@ function Restore-Backup {
             }
             throw "restore failed and the current database was put back: $reason"
         }
-        Say "To undo this restore: -Mode Restore -Backup '$saved' -ConfirmRestore"
-        Finish 'PASS' 'backup restored; start the older build, not the new one (it would upgrade the database again)'
+        $saved = (Get-Item -LiteralPath $saved -Force).FullName
+        Say 'To undo this restore, run this script with:'
+        Say "  -Mode Restore -Backup $(Quote $saved) -DataDir $(Quote $item.FullName) -BackupRoot $(Quote (Split-Path -Parent $saved)) -ConfirmRestore"
+        Finish 'PASS' "backup restored; start a build whose newest migration is $(@($read.rows)[-1].version) (a newer build upgrades the database again, an older one cannot open it)"
     }
     finally {
         foreach ($handle in $held) { $handle.Dispose() }
@@ -387,6 +405,10 @@ try {
     if (-not $item) { Finish 'STOP' "data folder not found: $DataDir" }
     $target = if ($item.LinkType) { "$($item.LinkType) -> $($item.Target)" } else { 'regular folder' }
     Say "Data folder: $DataDir ($target)"
+    if ($Mode -eq 'Restore') {
+        $problem = Get-DataDirProblem
+        if ($problem) { Finish 'STOP' $problem }
+    }
     $db = Join-Path $DataDir $dbName
     if (-not (Test-Path -LiteralPath $db)) { Finish 'STOP' 'meeting_minutes.sqlite not found (storage may be relocated; ask the user)' }
 

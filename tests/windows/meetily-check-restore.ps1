@@ -9,7 +9,7 @@
 $ErrorActionPreference = 'Stop'
 $script = Join-Path $PSScriptRoot '../../scripts/windows/meetily-check.ps1'
 $python = (Get-Command python, python3 -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-$root = Join-Path ([IO.Path]::GetTempPath()) "meetily-restore-test #$PID"
+$root = Join-Path ([IO.Path]::GetTempPath()) "meetily-restore-test '#$PID"
 New-Item -ItemType Directory -Path $root | Out-Null
 $dbName = 'meeting_minutes.sqlite'
 $migrations = Join-Path $root 'migrations'
@@ -116,7 +116,10 @@ try {
     Assert-Content $saved 'a,b,c|3|ok' 'copy of the replaced database'
     Write-Host 'OK: restore'
 
-    Invoke-Check 0 'VERDICT: PASS' ($c.restore + '-Backup', $saved, '-ConfirmRestore')
+    # Run exactly what was printed.
+    Assert ($output -match '(?m)^  (-Mode Restore -Backup .*)$') 'the undo command is printed'
+    $undo = @([regex]::Matches($Matches[1].Trim(), "'((?:[^']|'')*)'|\S+") | ForEach-Object { if ($_.Value[0] -eq "'") { $_.Groups[1].Value.Replace("''", "'") } else { $_.Value } })
+    Invoke-Check 0 'newest migration is 3 ' $undo
     Assert-Content $c.real 'a,b,c|3|ok' 'restore undone'
     Write-Host 'OK: a restore can be undone'
 
@@ -176,6 +179,10 @@ try {
     $hash = (Get-FileHash (Join-Path $c.backup $dbName)).Hash
     Assert-Refused $c 2 'has no migrations' ($c.full + '-ConfirmRestore', '-BackupHash', $hash) 'backup without migrations is refused'
 
+    & $python -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('INSERT INTO _sqlx_migrations VALUES (1,1)'); c.commit()" (Join-Path $c.backup $dbName)
+    $hash = (Get-FileHash (Join-Path $c.backup $dbName)).Hash
+    Assert-Refused $c 2 'meetings could not be read' ($c.full + '-ConfirmRestore', '-BackupHash', $hash) 'backup without a meetings table is refused'
+
     $c = New-Case 'locked'
     $lock = [IO.File]::Open((Join-Path $c.real 'restore.lock'), 'Create', 'ReadWrite', 'None')
     try { Invoke-Check 2 'another restore is running' ($c.full + '-ConfirmRestore') } finally { $lock.Dispose() }
@@ -190,10 +197,14 @@ try {
     @{ data_root = $c.real } | ConvertTo-Json | Set-Content -Path (Join-Path $default 'storage.json')
     $appData = $env:APPDATA
     $env:APPDATA = Join-Path $root 'appdata'
+    $moved = @('-Mode', 'Restore', '-Backup', $c.backup, '-BackupRoot', $c.roots, '-LogFile', "$root/none.log", '-ConfirmRestore')
+    $pattern = [regex]::Escape("-DataDir '$($c.real.Replace("'", "''"))'")
     try {
-        Assert-Refused $c 2 ([regex]::Escape("-DataDir '$($c.real)'")) @('-Mode', 'Restore', '-Backup', $c.backup, '-BackupRoot', $c.roots, '-LogFile', "$root/none.log", '-ConfirmRestore') 'relocated data folder is named, not guessed'
+        Assert-Refused $c 2 $pattern $moved 'relocated data folder is named, not guessed'
+        Assert-Content $default 'a,b,c|3|ok' 'unused default database'
+        Get-ChildItem -LiteralPath $default -Filter "$dbName*" | Remove-Item
+        Assert-Refused $c 2 $pattern $moved 'relocated data folder is named when the default has no database'
     } finally { $env:APPDATA = $appData }
-    Assert-Content $default 'a,b,c|3|ok' 'unused default database'
 
     # A copy of the script whose check after the swap always fails.
     $c = New-Case 'failed-swap'
@@ -210,7 +221,7 @@ try {
     Write-Host 'OK: a failed swap puts the current database back'
 
     # The same, with putting the files back failing too.
-    $putBack = 'Move-Item -LiteralPath $original -Destination $path -Force'
+    $putBack = 'Move-Item -LiteralPath $original -Destination $path'
     Assert ($original.Contains($putBack)) 'the rollback was found'
     Set-Content -Path "$root/scripts/windows/broken.ps1" -Value $original.Replace($check, 'if ($true)').Replace($putBack, 'throw "injected"')
     $script = "$root/scripts/windows/broken.ps1"
