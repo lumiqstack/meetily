@@ -5,7 +5,7 @@
 //! the machine unless that model is a cloud one.
 
 use super::related::MeetingRecord;
-use super::sections::{fold, truncate_chars};
+use super::sections::{fold, heading_text, truncate_chars};
 use super::store;
 use crate::summary::llm_target::LlmTarget;
 use crate::summary::processor::{clean_llm_markdown_detailed, rough_token_count};
@@ -404,7 +404,7 @@ fn summary_text(markdown: &str, terms: &[String], max: usize) -> String {
     let mut wanted = Vec::new();
     let mut heading = None;
     for (i, line) in lines.iter().enumerate() {
-        if line.trim_start().starts_with('#') {
+        if heading_text(line.trim()).is_some() {
             heading = Some(i);
         }
         if term_position(line, terms).is_some() {
@@ -558,7 +558,12 @@ async fn gather(
             continue;
         }
         let range = passage_range(segments, hit);
-        let text = passage_text(&segments[range.clone()]);
+        // Gemini imports keep the whole transcript in one segment.
+        let text = if segments[hit].text.chars().count() > PASSAGE_CHARS {
+            clip_around_term(&segments[hit].text, &terms, PASSAGE_CHARS)
+        } else {
+            passage_text(&segments[range.clone()])
+        };
         let at_seconds = segments[range.clone()].iter().find_map(|s| s.at_seconds);
         ranges.push(range);
         if text.is_empty() {
@@ -895,5 +900,25 @@ mod tests {
             assert!(text.contains("The cutover is on 14 March"), "{text}");
             assert!(text.chars().count() <= SUMMARY_CHARS);
         }
+    }
+
+    #[tokio::test]
+    async fn a_transcript_stored_as_one_segment_is_clipped_around_the_match() {
+        let pool = test_pool().await;
+        insert_meeting(&pool, "m", "Planning", "2026-12-21T15:00:00Z").await;
+        let filler = "unrelated talk ".repeat(400);
+        insert_segment(&pool, "m", "all", &format!("{filler}The cutover is on 14 March. {filler}"), 0.0, None).await;
+        let (sources, _) = gather(&pool, "When is the cutover?", &[], &AskScope::default(), 10_000).await.unwrap();
+        assert_eq!(sources.len(), 1);
+        assert!(sources[0].text.contains("The cutover is on 14 March"), "{}", sources[0].text);
+        assert!(sources[0].text.chars().count() <= PASSAGE_CHARS);
+    }
+
+    #[test]
+    fn a_match_in_a_long_summary_keeps_its_bold_heading() {
+        let notes = "- A topic nobody asked about, at some length\n".repeat(200);
+        let markdown = format!("## Meeting notes\n\n{notes}\n## Action Items\n\n**Ana**\n- Send the cutover plan");
+        let text = summary_text(&markdown, &["cutover".to_string()], SUMMARY_CHARS);
+        assert!(text.contains("**Ana**\n- Send the cutover plan"), "{text}");
     }
 }

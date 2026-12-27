@@ -66,7 +66,7 @@ pub fn sections(markdown: &str) -> Vec<Section> {
     out
 }
 
-fn heading_text(line: &str) -> Option<String> {
+pub(crate) fn heading_text(line: &str) -> Option<String> {
     let hashes = line.chars().take_while(|c| *c == '#').count();
     if (1..=6).contains(&hashes) {
         let rest = &line[hashes..];
@@ -158,6 +158,35 @@ const OVERVIEW_HEADINGS: &[&[&str]] = &[
     &["notas"],
     &["tl", "dr"],
     &["tldr"],
+];
+
+/// Other sections of a summary. Some models write them in bold after an ATX
+/// action heading, where only the name tells them from an owner's name.
+const OTHER_HEADINGS: &[&[&str]] = &[
+    &["risk"],
+    &["risks"],
+    &["blockers"],
+    &["issues"],
+    &["discussion"],
+    &["highlights"],
+    &["questions"],
+    &["notes"],
+    &["points"],
+    &["topics"],
+    &["updates"],
+    &["dates"],
+    &["attendees"],
+    &["participants"],
+    &["riesgos"],
+    &["bloqueos"],
+    &["problemas"],
+    &["discusion"],
+    &["preguntas"],
+    &["puntos"],
+    &["temas"],
+    &["fechas"],
+    &["asistentes"],
+    &["participantes"],
 ];
 
 /// Section names are short; a long heading naming "follow-up" or "next
@@ -376,6 +405,7 @@ pub fn action_items(markdown: &str) -> Vec<ActionItem> {
         } else if parent.map_or(true, |level| section.level <= level)
             || is_decision_heading(&section.heading)
             || is_overview_heading(&section.heading)
+            || has_phrase(&words(&section.heading), OTHER_HEADINGS)
         {
             parent = None;
             continue;
@@ -611,5 +641,13 @@ mod tests {
         let md = "## Action Items\n- Send the plan\n\n**Key Decisions**\n- Ship Friday\n\n**Summary**\n- A point";
         assert_eq!(action_items(md).len(), 1);
         assert_eq!(decisions(md), vec!["Ship Friday"]);
+    }
+
+    #[test]
+    fn a_bold_section_after_the_tasks_is_not_part_of_them() {
+        for heading in ["Risks", "Discussion Highlights", "Open Questions", "Riesgos", "Temas tratados"] {
+            let md = format!("## Action Items\n- Send the plan\n\n**{heading}**\n- Not a task");
+            assert_eq!(action_items(&md).len(), 1, "{heading}");
+        }
     }
 }
