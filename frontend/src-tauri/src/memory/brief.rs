@@ -107,12 +107,15 @@ pub fn assemble(
     by_date.sort_by(|(a, _), (b, _)| b.date.cmp(&a.date));
     for (record, _) in by_date {
         let Some(markdown) = summaries.get(&record.id) else { continue };
+        // Compared with newer meetings only: two similar tasks of one meeting
+        // ("Review the Q1 report", "Review the Q2 report") are two tasks.
+        let mut texts = Vec::new();
         for item in action_items(markdown) {
             let key = item_key(&item.text);
             if !seen_keys.insert(key.clone()) || seen_texts.iter().any(|newer| same_task(newer, &item.text)) {
                 continue;
             }
-            seen_texts.push(item.text.clone());
+            texts.push(item.text.clone());
             let done = states.get(&(record.id.clone(), key.clone())).copied().unwrap_or(item.checked);
             let entry = BriefItem {
                 meeting_id: record.id.clone(),
@@ -130,6 +133,7 @@ pub fn assemble(
                 open_items.push(entry);
             }
         }
+        seen_texts.extend(texts);
     }
 
     let related = related_meetings
@@ -285,5 +289,20 @@ mod tests {
         assert_eq!(brief.related.len(), 1);
         assert!(!brief.related[0].has_summary);
         assert_eq!(brief.related[0].overview, None);
+    }
+
+    #[tokio::test]
+    async fn similar_tasks_of_one_meeting_are_all_kept() {
+        let pool = test_pool().await;
+        insert_meeting(&pool, "w1", "Standup", "2026-12-06T15:00:00Z").await;
+        insert_summary(
+            &pool,
+            "w1",
+            r###"{"markdown":"## Action Items\n\n- Review the Q1 budget report\n- Review the Q2 budget report\n- Review the Q2 budget report"}"###,
+        )
+        .await;
+        let brief = build(&pool, &target_for_event(&event("Standup", "x"))).await.unwrap();
+        let open: Vec<&str> = brief.open_items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(open, vec!["Review the Q1 budget report", "Review the Q2 budget report"]);
     }
 }
