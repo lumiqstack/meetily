@@ -9,7 +9,7 @@
 $ErrorActionPreference = 'Stop'
 $script = Join-Path $PSScriptRoot '../../scripts/windows/meetily-check.ps1'
 $python = (Get-Command python, python3 -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-$root = Join-Path ([IO.Path]::GetTempPath()) "meetily-restore-test-$PID"
+$root = Join-Path ([IO.Path]::GetTempPath()) "meetily-restore-test #$PID"
 New-Item -ItemType Directory -Path $root | Out-Null
 $dbName = 'meeting_minutes.sqlite'
 $migrations = Join-Path $root 'migrations'
@@ -162,6 +162,39 @@ try {
     Assert-Content $c.real 'a,b|2|ok' 'restored over a broken database'
     Write-Host 'OK: broken current database'
 
+    # A closed database has no -wal or -shm, and checking it must not add them.
+    $c = New-Case 'closed'
+    & $python $readTool (Join-Path $c.real $dbName) | Out-Null
+    Invoke-Check 3 'VERDICT: READY' $c.full
+    $left = (Get-ChildItem -LiteralPath $c.real -Force | Sort-Object Name).Name -join ','
+    Assert ($left -eq "$dbName,settings.json") "checking adds no files, got $left"
+    Write-Host 'OK: checking a closed database adds no files'
+
+    $c = New-Case 'not-meetily'
+    Get-ChildItem -LiteralPath $c.backup | Remove-Item
+    & $python -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('CREATE TABLE _sqlx_migrations (version, success)')" (Join-Path $c.backup $dbName)
+    $hash = (Get-FileHash (Join-Path $c.backup $dbName)).Hash
+    Assert-Refused $c 2 'has no migrations' ($c.full + '-ConfirmRestore', '-BackupHash', $hash) 'backup without migrations is refused'
+
+    $c = New-Case 'locked'
+    $lock = [IO.File]::Open((Join-Path $c.real 'restore.lock'), 'Create', 'ReadWrite', 'None')
+    try { Invoke-Check 2 'another restore is running' ($c.full + '-ConfirmRestore') } finally { $lock.Dispose() }
+    Assert-Content $c.real 'a,b,c|3|ok' 'second restore'
+    Write-Host 'OK: a second restore at the same time is refused'
+
+    # Without -DataDir, a default folder that Meetily has moved out of is not used.
+    $c = New-Case 'moved'
+    $default = Join-Path $root 'appdata/com.meetily.ai'
+    New-Item -ItemType Directory -Path $default | Out-Null
+    Copy-Item -Path (Join-Path $c.real "$dbName*") -Destination $default
+    @{ data_root = $c.real } | ConvertTo-Json | Set-Content -Path (Join-Path $default 'storage.json')
+    $appData = $env:APPDATA
+    $env:APPDATA = Join-Path $root 'appdata'
+    try {
+        Assert-Refused $c 2 ([regex]::Escape("-DataDir '$($c.real)'")) @('-Mode', 'Restore', '-Backup', $c.backup, '-BackupRoot', $c.roots, '-LogFile', "$root/none.log", '-ConfirmRestore') 'relocated data folder is named, not guessed'
+    } finally { $env:APPDATA = $appData }
+    Assert-Content $default 'a,b,c|3|ok' 'unused default database'
+
     # A copy of the script whose check after the swap always fails.
     $c = New-Case 'failed-swap'
     $original = Get-Content -LiteralPath $script -Raw
@@ -175,6 +208,16 @@ try {
     try { Invoke-Check 1 'the current database was put back' ($c.full + '-ConfirmRestore') } finally { $script = $good }
     Assert ((Get-State $c.real) -eq $before) 'a failed swap leaves the data folder as it was'
     Write-Host 'OK: a failed swap puts the current database back'
+
+    # The same, with putting the files back failing too.
+    $putBack = 'Move-Item -LiteralPath $original -Destination $path -Force'
+    Assert ($original.Contains($putBack)) 'the rollback was found'
+    Set-Content -Path "$root/scripts/windows/broken.ps1" -Value $original.Replace($check, 'if ($true)').Replace($putBack, 'throw "injected"')
+    $script = "$root/scripts/windows/broken.ps1"
+    try { Invoke-Check 1 '(?s)DO NOT START MEETILY.*injected.*Original database files are in.*does not match the backup' ($c.full + '-ConfirmRestore') } finally { $script = $good }
+    $saved = Get-ChildItem -LiteralPath $c.roots -Directory -Filter '*-before-restore' | Sort-Object Name | Select-Object -Last 1
+    Assert-Content $saved.FullName 'a,b,c|3|ok' 'complete copy after a failed rollback'
+    Write-Host 'OK: a failed rollback is reported'
 
     if ($IsWindows) {
         $c = New-Case 'open'

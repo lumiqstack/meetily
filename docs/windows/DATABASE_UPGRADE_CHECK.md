@@ -104,6 +104,10 @@ Run these from an up-to-date `main` checkout: older copies of the script have
 no `Restore` mode. Close Meetily first; the script refuses to run while it is
 open.
 
+If Meetily's data was moved in its storage settings (or with
+`MEETILY_DATA_DIR`), add `-DataDir "<that folder>"` to both commands. The
+script stops and prints the folder if it is needed.
+
 1. Check the backup. This changes nothing:
 
    ```powershell
@@ -125,6 +129,9 @@ open.
    `VERDICT: PASS` means the old database is back. The database it replaced is
    kept in a `...-before-restore` folder beside the other backups, and the
    summary prints the command that puts it back.
+
+   `SCRIPT ERROR` with `DO NOT START MEETILY`: leave Meetily closed and STOP.
+   The summary names the folder that holds the complete current database.
 
 3. Start the **older** build. The new build would upgrade the database again.
 

@@ -71,6 +71,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$dataDirGiven = $PSBoundParameters.ContainsKey('DataDir')
 if (-not $BackupRoot) {
     # A data folder that links to another drive (a junction onto D:, say) keeps
     # its backups beside the folder it links to, not on the system drive.
@@ -152,6 +153,17 @@ function Test-BackupHashes([string]$folder, [string]$sums, [string]$typed) {
 function Get-DbUseProblem {
     # Returns why the live database must not be replaced now, or nothing.
     if (Get-Process meetily -ErrorAction SilentlyContinue) { return 'Meetily is open; close it and rerun' }
+    # Meetily can keep its data elsewhere, leaving an unused database in the default folder.
+    if (-not $dataDirGiven) {
+        $active = $env:MEETILY_DATA_DIR
+        $pointer = Join-Path $DataDir 'storage.json'
+        if (-not $active -and (Test-Path -LiteralPath $pointer)) {
+            $active = (Get-Content -LiteralPath $pointer -Raw | ConvertFrom-Json).data_root
+        }
+        if ($active -and [IO.Path]::GetFullPath($active).TrimEnd('\', '/') -ne [IO.Path]::GetFullPath($DataDir).TrimEnd('\', '/')) {
+            return "Meetily keeps its data in $active; rerun with -DataDir '$active'"
+        }
+    }
     foreach ($name in $dbAllFiles) {
         $file = Get-Item -LiteralPath (Join-Path $DataDir $name) -Force -ErrorAction SilentlyContinue
         if (-not $file) { continue }
@@ -168,7 +180,8 @@ function Read-Db([string]$path) {
     if ($py) {
         $code = @'
 import json, sqlite3, sys
-c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+from urllib.parse import quote
+c = sqlite3.connect("file:" + quote(sys.argv[1]) + "?mode=ro", uri=True)
 integrity = c.execute("PRAGMA integrity_check").fetchone()[0]
 rows = [{"version": str(v), "success": int(s)} for v, s in c.execute("SELECT version, success FROM _sqlx_migrations ORDER BY version")]
 print(json.dumps({"integrity": integrity, "rows": rows}))
@@ -183,6 +196,7 @@ print(json.dumps({"integrity": integrity, "rows": rows}))
         $integrity = (& $sqlite.Source -readonly $path 'PRAGMA integrity_check;' | Select-Object -First 1)
         $rows = & $sqlite.Source -readonly -separator '|' $path 'SELECT version, success FROM _sqlx_migrations ORDER BY version;' |
             ForEach-Object { $v, $s = $_ -split '\|'; [pscustomobject]@{ version = $v; success = [int]$s } }
+        if ($LASTEXITCODE -ne 0) { throw "sqlite3 could not read the migrations in $path" }
         return [pscustomobject]@{ integrity = $integrity; rows = @($rows) }
     }
     return $null
@@ -196,8 +210,9 @@ function Read-MeetingIds([string]$path) {
     if ($py) {
         $code = @'
 import sqlite3, sys
+from urllib.parse import quote
 try:
-    c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+    c = sqlite3.connect("file:" + quote(sys.argv[1]) + "?mode=ro", uri=True)
     for (i,) in c.execute("SELECT id FROM meetings"): print(i)
 except sqlite3.Error:
     sys.exit(1)
@@ -229,8 +244,11 @@ function Restore-Backup {
     $work = Join-Path $DataDir "restore-$stamp"
     $old = Join-Path $work 'old'
     $keepWork = $false
-    New-Item -ItemType Directory -Path $work, $old | Out-Null
+    $held = [System.Collections.Generic.List[IO.FileStream]]::new()
+    try { $held.Add([IO.FileStream]::new((Join-Path $DataDir 'restore.lock'), 'OpenOrCreate', 'ReadWrite', 'None', 1, [IO.FileOptions]::DeleteOnClose)) }
+    catch { Finish 'STOP' 'another restore is running, or the data folder is not writable; nothing was changed' }
     try {
+        New-Item -ItemType Directory -Path $work, $old | Out-Null
         foreach ($name in $dbDataFiles) {
             $source = Join-Path $Backup $name
             if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination $work }
@@ -249,15 +267,24 @@ function Restore-Backup {
         if (-not $read) { Finish 'STOP' 'neither Python nor sqlite3 is available; nothing was changed' }
         Say "Integrity (backup): $($read.integrity)"
         if ($read.integrity -ne 'ok') { Finish 'STOP' 'backup integrity check failed; nothing was changed' }
+        if (-not @($read.rows)) { Finish 'STOP' 'the backup has no migrations, so it is not a Meetily database; nothing was changed' }
         if (@($read.rows | Where-Object { $_.success -ne 1 })) { Finish 'STOP' 'the backup has a migration recorded as failed; nothing was changed' }
         Say "Applied migrations (backup): $(@($read.rows).Count), newest $(@($read.rows)[-1].version)"
 
-        # The current database may be the broken one, so not being able to read it is no reason to stop.
+        # Read a copy: even a read-only open can add -wal and -shm files. The current
+        # database may be the broken one, so failing to read it is no reason to stop.
+        $peek = Join-Path $work 'current'
+        New-Item -ItemType Directory -Path $peek | Out-Null
+        foreach ($name in $dbDataFiles) {
+            $path = Join-Path $DataDir $name
+            if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination $peek }
+        }
         $now = $null
-        try { $now = Read-Db $db } catch { }
+        try { $now = Read-Db (Join-Path $peek $dbName) } catch { }
         Say "Applied migrations (current): $(if ($now) { "$(@($now.rows).Count), newest $(@($now.rows)[-1].version)" } else { 'could not be read' })"
         $kept = Read-MeetingIds $staged
-        $current = Read-MeetingIds $db
+        $current = Read-MeetingIds (Join-Path $peek $dbName)
+        Remove-Item -LiteralPath $peek -Recurse -Force
         $missing = if ($kept -and $current) {
             $keptIds = [System.Collections.Generic.HashSet[string]]::new([string[]]@($kept.ids))
             "$(@($current.ids | Where-Object { -not $keptIds.Contains($_) }).Count) of $(@($current.ids).Count) current meeting(s)"
@@ -269,18 +296,29 @@ function Restore-Backup {
 
         $problem = Get-DbUseProblem
         if ($problem) { Finish 'STOP' "$problem; nothing was changed" }
+        # Held until the swap or its rollback is over: others may read these files
+        # and this script may move them, but no program can write to them.
+        foreach ($name in $dbAllFiles) {
+            $path = Join-Path $DataDir $name
+            if (-not (Test-Path -LiteralPath $path)) { continue }
+            try { $held.Add([IO.File]::Open($path, 'Open', 'Read', 'Read, Delete')) }
+            catch { Finish 'STOP' "$name is in use by another program; nothing was changed" }
+        }
         $saved = Join-Path $BackupRoot "$stamp-before-restore"
         New-Item -ItemType Directory -Path $saved | Out-Null
-        foreach ($name in $dbAllFiles) {
-            $path = Join-Path $DataDir $name
-            if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination $saved }
-        }
-        Save-Hashes $saved
-        foreach ($name in $dbAllFiles) {
-            $path = Join-Path $DataDir $name
-            if ((Test-Path -LiteralPath $path) -and (Get-Sha $path) -ne (Get-Sha (Join-Path $saved $name))) {
-                Finish 'STOP' "the copy of the current $name does not match it; nothing was changed"
+        try {
+            foreach ($name in $dbAllFiles) {
+                $path = Join-Path $DataDir $name
+                if (-not (Test-Path -LiteralPath $path)) { continue }
+                Copy-Item -LiteralPath $path -Destination $saved
+                if ((Get-Sha $path) -ne (Get-Sha (Join-Path $saved $name))) { throw "the copy of $name does not match it" }
             }
+            Save-Hashes $saved
+        } catch {
+            # An incomplete copy must not be offered as a backup later.
+            $reason = $_.Exception.Message
+            Remove-Item -LiteralPath $saved -Recurse -Force -ErrorAction SilentlyContinue
+            throw "could not save the current database, nothing was changed: $reason"
         }
         Say "Current database saved to: $saved"
 
@@ -295,21 +333,30 @@ function Restore-Backup {
             }
         } catch {
             $reason = $_.Exception.Message
-            $keepWork = $true
+            $failed = @()
             # Only files whose original is safely in $old, or that had no original, are ours to remove.
             foreach ($name in $dbAllFiles) {
                 $path = Join-Path $DataDir $name
                 $original = Join-Path $old $name
-                if (Test-Path -LiteralPath $original) { Move-Item -LiteralPath $original -Destination $path -Force }
-                elseif ((Test-Path -LiteralPath $path) -and -not (Test-Path -LiteralPath (Join-Path $saved $name))) { Remove-Item -LiteralPath $path -Force }
+                try {
+                    if (Test-Path -LiteralPath $original) { Move-Item -LiteralPath $original -Destination $path -Force }
+                    elseif ((Test-Path -LiteralPath $path) -and -not (Test-Path -LiteralPath (Join-Path $saved $name))) { Remove-Item -LiteralPath $path -Force }
+                } catch { $failed += "${name}: $($_.Exception.Message)" }
             }
-            $keepWork = $false
+            if ($failed) {
+                $keepWork = $true
+                Say 'DO NOT START MEETILY: the data folder now holds a mix of old and restored files.'
+                $failed | ForEach-Object { Say "  Could not put back $_" }
+                Say "  The complete current database is in: $saved"
+                throw "restore failed ($reason) and the current database could not be fully put back"
+            }
             throw "restore failed and the current database was put back: $reason"
         }
         Say "To undo this restore: -Mode Restore -Backup '$saved' -ConfirmRestore"
         Finish 'PASS' 'backup restored; start the older build, not the new one (it would upgrade the database again)'
     }
     finally {
+        foreach ($handle in $held) { $handle.Dispose() }
         if ($keepWork) { Say "Original database files are in: $old" }
         else { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
     }
