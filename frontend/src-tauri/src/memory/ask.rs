@@ -5,7 +5,7 @@
 //! the machine unless that model is a cloud one.
 
 use super::related::MeetingRecord;
-use super::sections::{fold, truncate_chars, words};
+use super::sections::{fold, truncate_chars};
 use super::store;
 use crate::summary::llm_target::LlmTarget;
 use crate::summary::processor::{clean_llm_markdown_detailed, rough_token_count};
@@ -373,6 +373,26 @@ fn passage_range(segments: &[Segment], hit: usize) -> std::ops::Range<usize> {
     start..end
 }
 
+/// Where the first word that starts with a term begins, in characters.
+fn term_position(line: &str, terms: &[String]) -> Option<usize> {
+    let mut at = 0;
+    for word in line.split(|c: char| !c.is_alphanumeric()) {
+        let folded = fold(word);
+        if !word.is_empty() && terms.iter().any(|term| folded.starts_with(term.as_str())) {
+            return Some(at);
+        }
+        at += word.chars().count() + 1;
+    }
+    None
+}
+
+/// At most `max` characters of a line, a quarter of them before its term.
+fn clip_around_term(line: &str, terms: &[String], max: usize) -> String {
+    let start = term_position(line, terms).unwrap_or(0).saturating_sub(max / 4);
+    let text: String = line.chars().skip(start).take(max.saturating_sub(2)).collect();
+    format!("{}{}…", if start > 0 { "…" } else { "" }, text.trim())
+}
+
 /// A summary cut to `max` characters. A long one keeps the lines that mention
 /// a term, each with its heading, then as much of the opening as fits: the
 /// tasks of a long recap are at its end.
@@ -387,7 +407,7 @@ fn summary_text(markdown: &str, terms: &[String], max: usize) -> String {
         if line.trim_start().starts_with('#') {
             heading = Some(i);
         }
-        if words(line).iter().any(|word| terms.iter().any(|term| word.starts_with(term.as_str()))) {
+        if term_position(line, terms).is_some() {
             wanted.extend(heading);
             wanted.push(i);
         }
@@ -395,36 +415,40 @@ fn summary_text(markdown: &str, terms: &[String], max: usize) -> String {
     if wanted.is_empty() {
         return truncate_chars(markdown, max);
     }
-    let mut kept = std::collections::BTreeSet::new();
+    let mut kept = std::collections::BTreeMap::new();
     let mut used = 0;
     // Three more per line cover its newline and a mark for a gap.
     let cost = |i: usize| lines[i].chars().count() + 3;
     for i in wanted {
-        if !kept.contains(&i) && used + cost(i) <= max {
-            used += cost(i);
-            kept.insert(i);
+        if kept.contains_key(&i) {
+            continue;
+        }
+        let left = max.saturating_sub(used + 3);
+        // Half of what is left, so one long paragraph leaves room for others.
+        let line = if cost(i) <= left + 3 { lines[i].to_string() } else { clip_around_term(lines[i], terms, left / 2) };
+        used += line.chars().count() + 3;
+        kept.insert(i, line);
+        if used + 100 > max {
+            break;
         }
     }
     for i in 0..lines.len() {
-        if kept.contains(&i) {
+        if kept.contains_key(&i) {
             continue;
         }
         if used + cost(i) > max {
             break;
         }
         used += cost(i);
-        kept.insert(i);
-    }
-    if kept.is_empty() {
-        return truncate_chars(markdown, max);
+        kept.insert(i, lines[i].to_string());
     }
     let mut out = String::new();
     let mut next = 0;
-    for i in kept {
+    for (i, line) in kept {
         if i > next {
             out.push_str("…\n");
         }
-        out.push_str(lines[i]);
+        out.push_str(&line);
         out.push('\n');
         next = i + 1;
     }
@@ -855,6 +879,21 @@ mod tests {
         for question in ["What happened this week?", "¿Qué pasó esta semana?"] {
             let (sources, _) = gather(&pool, question, &[], &scope, 10_000).await.unwrap();
             assert_eq!(sources.len(), 2, "{question}");
+        }
+    }
+
+    #[test]
+    fn a_matching_paragraph_over_the_limit_is_clipped_not_dropped() {
+        let terms = vec!["cutover".to_string()];
+        let filler = "unrelated ".repeat(700);
+        for paragraph in [
+            format!("The cutover is on 14 March. {filler}"),
+            format!("{filler}The cutover is on 14 March. {filler}"),
+        ] {
+            let text = summary_text(&format!("## Meeting notes\n\n{paragraph}"), &terms, SUMMARY_CHARS);
+            assert!(text.starts_with("## Meeting notes"));
+            assert!(text.contains("The cutover is on 14 March"), "{text}");
+            assert!(text.chars().count() <= SUMMARY_CHARS);
         }
     }
 }
