@@ -51,13 +51,26 @@ impl Relation {
     }
 }
 
+/// The first 16 bytes of every global appointment id, in hex.
+const GLOBAL_ID_PREFIX: &str = "040000008200E00074C5B7101A82E008";
+
 /// The series part of an Outlook event id. A recurring instance's id is the
 /// global appointment id, `@`, then the occurrence start (see
-/// `outlook_com::build_event`); a one-off meeting has no series.
-pub fn series_key(event_id: &str) -> Option<&str> {
+/// `outlook_com::build_event`); a one-off meeting has no series. An
+/// occurrence that was moved or edited carries its original date in the four
+/// bytes after the prefix ([MS-OXOCAL] 2.2.1.27), zero in the others, so
+/// they are cleared here.
+pub fn series_key(event_id: &str) -> Option<String> {
     let (series, occurrence) = event_id.rsplit_once('@')?;
     DateTime::parse_from_rfc3339(occurrence).ok()?;
-    (!series.is_empty()).then_some(series)
+    let date = GLOBAL_ID_PREFIX.len()..GLOBAL_ID_PREFIX.len() + 8;
+    let has_date = series.get(..date.start).is_some_and(|p| p.eq_ignore_ascii_case(GLOBAL_ID_PREFIX))
+        && series.get(date.clone()).is_some();
+    let mut key = series.to_string();
+    if has_date {
+        key.replace_range(date, "00000000");
+    }
+    (!key.is_empty()).then_some(key)
 }
 
 /// Subject words without dates, numbers, reply prefixes or punctuation, so
@@ -66,6 +79,9 @@ pub fn title_key(title: &str) -> String {
     const NOISE: &[&str] = &[
         "re", "fw", "fwd", "rv", "canceled", "cancelled", "cancelado", "updated", "invitation", "jan", "feb", "mar",
         "apr", "may", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec", "ene", "abr", "ago", "dic",
+        "january", "february", "march", "april", "june", "july", "august", "september", "october", "november",
+        "december", "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre",
+        "setiembre", "octubre", "noviembre", "diciembre",
     ];
     words(title)
         .into_iter()
@@ -187,7 +203,7 @@ mod tests {
 
     #[test]
     fn series_key_needs_an_occurrence_stamp() {
-        assert_eq!(series_key("0400ABC@2026-12-03T15:00:00+00:00"), Some("0400ABC"));
+        assert_eq!(series_key("0400ABC@2026-12-03T15:00:00+00:00"), Some("0400ABC".to_string()));
         assert_eq!(series_key("0400ABC"), None);
         assert_eq!(series_key("someone@example.com"), None);
     }
@@ -257,5 +273,23 @@ mod tests {
     fn limit_keeps_the_best() {
         let records: Vec<MeetingRecord> = (1..=8).map(|d| record(&format!("s{d}"), "Standup", d, None, &[])).collect();
         assert_eq!(ids(&related(&target("Standup", None, &[]), &records, 3)), vec!["s8", "s7", "s6"]);
+    }
+
+    #[test]
+    fn a_moved_occurrence_belongs_to_its_series() {
+        // Bytes 17 to 20 of the id hold the original date of a changed
+        // occurrence and are zero for the others.
+        let series = "040000008200E00074C5B7101A82E00800000000B0A1C2D3E4F5DA01000000000000000010000000AABBCCDDEEFF00112233445566778899";
+        let moved = "040000008200E00074C5B7101A82E00807EA0C0AB0A1C2D3E4F5DA01000000000000000010000000AABBCCDDEEFF00112233445566778899";
+        let records = vec![record("moved", "1:1", 11, Some(&format!("{moved}@2026-12-11T15:00:00+00:00")), &[])];
+        let found = related(&target("1:1", Some(&format!("{series}@2026-12-20T15:00:00+00:00")), &[]), &records, 5);
+        assert_eq!(ids(&found), vec!["moved"]);
+        assert_eq!(found[0].1, Relation::SameSeries);
+    }
+
+    #[test]
+    fn title_key_ignores_full_month_names() {
+        assert_eq!(title_key("Steering committee December 12"), title_key("Steering committee January 9"));
+        assert_eq!(title_key("Comité 5 de enero"), title_key("Comité 2 de febrero"));
     }
 }

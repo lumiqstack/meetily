@@ -10,6 +10,8 @@ pub struct Section {
     /// Heading text without `#` or emphasis; empty for text before the first
     /// heading.
     pub heading: String,
+    /// Number of `#`; a bold line used as a heading ranks below all of them.
+    pub level: usize,
     pub body: String,
 }
 
@@ -22,12 +24,15 @@ pub struct ActionItem {
     pub checked: bool,
 }
 
+const BOLD_LEVEL: usize = 7;
+
 /// Splits on ATX headings and on lines that are bold and nothing else
 /// (`**Action Items**`), which some models write instead. Lines inside code
 /// fences never split.
 pub fn sections(markdown: &str) -> Vec<Section> {
     let mut out = Vec::new();
     let mut heading = String::new();
+    let mut level = 0;
     let mut body = String::new();
     let mut in_fence = false;
 
@@ -40,9 +45,13 @@ pub fn sections(markdown: &str) -> Vec<Section> {
         match next {
             Some(text) => {
                 if !heading.is_empty() || !body.trim().is_empty() {
-                    out.push(Section { heading, body: body.trim_end().to_string() });
+                    out.push(Section { heading, level, body: body.trim_end().to_string() });
                 }
                 heading = text;
+                level = match trimmed.chars().take_while(|c| *c == '#').count() {
+                    0 => BOLD_LEVEL,
+                    hashes => hashes,
+                };
                 body = String::new();
             }
             None => {
@@ -52,12 +61,12 @@ pub fn sections(markdown: &str) -> Vec<Section> {
         }
     }
     if !heading.is_empty() || !body.trim().is_empty() {
-        out.push(Section { heading, body: body.trim_end().to_string() });
+        out.push(Section { heading, level, body: body.trim_end().to_string() });
     }
     out
 }
 
-fn heading_text(line: &str) -> Option<String> {
+pub(crate) fn heading_text(line: &str) -> Option<String> {
     let hashes = line.chars().take_while(|c| *c == '#').count();
     if (1..=6).contains(&hashes) {
         let rest = &line[hashes..];
@@ -122,6 +131,7 @@ const ACTION_HEADINGS: &[&[&str]] = &[
     &["todo"],
     &["todos"],
     &["tasks"],
+    &["accion"],
     &["acciones"],
     &["tareas"],
     &["pendientes"],
@@ -148,6 +158,35 @@ const OVERVIEW_HEADINGS: &[&[&str]] = &[
     &["notas"],
     &["tl", "dr"],
     &["tldr"],
+];
+
+/// Other sections of a summary. Some models write them in bold after an ATX
+/// action heading, where only the name tells them from an owner's name.
+const OTHER_HEADINGS: &[&[&str]] = &[
+    &["risk"],
+    &["risks"],
+    &["blockers"],
+    &["issues"],
+    &["discussion"],
+    &["highlights"],
+    &["questions"],
+    &["notes"],
+    &["points"],
+    &["topics"],
+    &["updates"],
+    &["dates"],
+    &["attendees"],
+    &["participants"],
+    &["riesgos"],
+    &["bloqueos"],
+    &["problemas"],
+    &["discusion"],
+    &["preguntas"],
+    &["puntos"],
+    &["temas"],
+    &["fechas"],
+    &["asistentes"],
+    &["participantes"],
 ];
 
 /// Section names are short; a long heading naming "follow-up" or "next
@@ -259,7 +298,7 @@ fn columns(header: &[String]) -> Columns {
         let any = |names: &[&str]| w.iter().any(|word| names.contains(&word.as_str()));
         if any(&["reference", "segment", "timestamp", "stamp", "referencia", "fragmento"]) {
             columns.reference.push(index);
-        } else if columns.owner.is_none() && any(&["owner", "owners", "responsible", "assignee", "who", "responsable", "encargado"]) {
+        } else if columns.owner.is_none() && any(&["owner", "owners", "responsible", "assignee", "who", "responsable", "encargado", "encargada", "propietario", "propietaria", "asignado", "asignada"]) {
             columns.owner = Some(index);
         } else if columns.due.is_none() && any(&["due", "deadline", "date", "when", "fecha", "plazo"]) {
             columns.due = Some(index);
@@ -281,8 +320,20 @@ fn meaningful(value: &str) -> Option<String> {
 /// Teams writes these under its task list; they are not tasks.
 const BOILERPLATE: &[&str] = &["are these tasks useful", "open original teams recap", "no action items", "no se asignaron", "none identified"];
 
+/// "None noted in this section." is what the summary prompt asks for when a
+/// section is empty; the Spanish form is its translation.
+fn says_empty(folded: &str) -> bool {
+    let text = folded.trim().trim_end_matches('.');
+    meaningful(text).is_none()
+        || (["none", "no ", "nothing", "ningun", "nada", "sin "].iter().any(|start| text.starts_with(start))
+            && ["in this section", "en esta seccion"].iter().any(|end| text.ends_with(end)))
+}
+
 fn worth_keeping(text: &str) -> bool {
     let folded = fold(text);
+    if says_empty(&folded) {
+        return false;
+    }
     if folded.chars().filter(|c| c.is_alphanumeric()).count() < 3 {
         return false;
     }
@@ -340,13 +391,28 @@ fn items_in(body: &str) -> Vec<ActionItem> {
     items
 }
 
-/// Every action item in the summary's action sections, in order.
+/// Every action item in the summary's action sections, in order. Headings
+/// below an action heading (one per owner, say) are part of its section,
+/// except under a top-level one, which is the summary's title.
 pub fn action_items(markdown: &str) -> Vec<ActionItem> {
-    sections(markdown)
-        .iter()
-        .filter(|section| is_action_heading(&section.heading))
-        .flat_map(|section| items_in(&section.body))
-        .collect()
+    let mut items = Vec::new();
+    let mut parent: Option<usize> = None;
+    for section in sections(markdown) {
+        if is_action_heading(&section.heading) {
+            if parent.map_or(true, |level| section.level <= level) {
+                parent = (section.level > 1).then_some(section.level);
+            }
+        } else if parent.map_or(true, |level| section.level <= level)
+            || is_decision_heading(&section.heading)
+            || is_overview_heading(&section.heading)
+            || has_phrase(&words(&section.heading), OTHER_HEADINGS)
+        {
+            parent = None;
+            continue;
+        }
+        items.extend(items_in(&section.body));
+    }
+    items
 }
 
 /// The list items of the summary's decision sections.
@@ -540,5 +606,48 @@ mod tests {
         assert_eq!(item_key("Send the plan!"), item_key("send   the PLAN"));
         assert_ne!(item_key("Send the plan"), item_key("Send the budget"));
         assert_eq!(item_key("x").len(), 16);
+    }
+
+    #[test]
+    fn a_section_the_summary_says_is_empty_has_no_items() {
+        // The summary prompt asks for this sentence when a section is empty.
+        assert!(action_items("## Action Items\n\n- None noted in this section.").is_empty());
+        assert!(action_items("## Action Items\n\n| Owner | Task | Due |\n| --- | --- | --- |\n| — | None noted in this section. | — |").is_empty());
+        assert!(action_items("## Action Items\n\n- None\n- N/A").is_empty());
+        assert!(decisions("## Key Decisions\n\n- None noted in this section.").is_empty());
+        assert_eq!(action_items("## Action Items\n\n- None of the vendors replied: chase them").len(), 1);
+    }
+
+    #[test]
+    fn reads_a_summary_translated_to_spanish() {
+        let items = action_items(
+            "## Elementos de acción\n\n| **Propietario** | Tarea | Fecha límite |\n| --- | --- | --- |\n| Ana | Enviar el plan | viernes |",
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "Enviar el plan");
+        assert_eq!(items[0].owner.as_deref(), Some("Ana"));
+        assert_eq!(items[0].due.as_deref(), Some("viernes"));
+    }
+
+    #[test]
+    fn items_grouped_under_subheadings_belong_to_the_section() {
+        let md = "# Client follow-up\n\n## Summary\n\n- a point\n\n## Action Items\n\n**Ana**\n- Send the plan\n\n### Bo\n- Book the room\n\n## Risks\n- Not a task";
+        let texts: Vec<String> = action_items(md).into_iter().map(|i| i.text).collect();
+        assert_eq!(texts, vec!["Send the plan", "Book the room"]);
+        // Bold lines used as section headings end each other.
+        let md = "**Action Items**\n- Send the plan\n\n**Notes**\n- Not a task";
+        assert_eq!(action_items(md).len(), 1);
+        // A named section below the tasks is not part of them.
+        let md = "## Action Items\n- Send the plan\n\n**Key Decisions**\n- Ship Friday\n\n**Summary**\n- A point";
+        assert_eq!(action_items(md).len(), 1);
+        assert_eq!(decisions(md), vec!["Ship Friday"]);
+    }
+
+    #[test]
+    fn a_bold_section_after_the_tasks_is_not_part_of_them() {
+        for heading in ["Risks", "Discussion Highlights", "Open Questions", "Riesgos", "Temas tratados"] {
+            let md = format!("## Action Items\n- Send the plan\n\n**{heading}**\n- Not a task");
+            assert_eq!(action_items(&md).len(), 1, "{heading}");
+        }
     }
 }

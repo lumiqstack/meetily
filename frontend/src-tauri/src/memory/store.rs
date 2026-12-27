@@ -280,4 +280,29 @@ pub(crate) mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded["a"], "Alpha");
     }
+
+    #[tokio::test]
+    async fn migration_indexes_the_summaries_of_an_existing_database() {
+        const MEMORY: i64 = 20261224000000;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        let all = sqlx::migrate!("./migrations");
+        for migration in all.iter().filter(|m| m.version < MEMORY) {
+            sqlx::raw_sql(migration.sql.as_ref()).execute(&pool).await.unwrap();
+        }
+        for id in ["recap", "broken", "legacy", "number", "empty"] {
+            insert_meeting(&pool, id, id, "2026-12-01T10:00:00Z").await;
+        }
+        insert_summary(&pool, "recap", r###"{"markdown":"Revisión del presupuesto"}"###).await;
+        insert_summary(&pool, "broken", "{\"markdown\":\"presupuesto").await;
+        insert_summary(&pool, "legacy", r###"{"SessionSummary":{"title":"presupuesto"}}"###).await;
+        insert_summary(&pool, "number", r###"{"markdown":7}"###).await;
+        sqlx::query("INSERT INTO summary_processes (meeting_id, status, created_at, updated_at) VALUES ('empty', 'pending', '', '')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for migration in all.iter().filter(|m| m.version >= MEMORY) {
+            sqlx::raw_sql(migration.sql.as_ref()).execute(&pool).await.unwrap();
+        }
+        assert_eq!(summary_hits(&pool, "presupuesto").await, vec!["recap"]);
+    }
 }
