@@ -230,6 +230,13 @@ try {
     Assert-Content $saved.FullName 'a,b,c|3|ok' 'complete copy after a failed rollback'
     Write-Host 'OK: a failed rollback is reported'
 
+    # The way out of that: restore the complete copy, with no database in place.
+    Get-ChildItem -LiteralPath $c.real -Filter "$dbName*" -File | Remove-Item
+    Invoke-Check 0 '(?s)no current database.*VERDICT: PASS' ($c.restore + '-Backup', $saved.FullName, '-ConfirmRestore')
+    Assert ($output -notmatch 'To undo this restore') 'nothing to undo to'
+    Assert-Content $c.real 'a,b,c|3|ok' 'restored without a current database'
+    Write-Host 'OK: missing current database'
+
     if ($IsWindows) {
         $c = New-Case 'open'
         $handle = [IO.File]::Open((Join-Path $c.real $dbName), 'Open', 'Read', 'ReadWrite')

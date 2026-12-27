@@ -250,12 +250,15 @@ function Restore-Backup {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
     $work = Join-Path $DataDir "restore-$stamp"
     $old = Join-Path $work 'old'
+    $undone = Join-Path $work 'undone'
+    # A missing database is a reason to restore too, for example after a failed rollback.
+    $hadDb = Test-Path -LiteralPath $db
     $keepWork = $false
     $held = [System.Collections.Generic.List[IO.FileStream]]::new()
     try { $held.Add([IO.FileStream]::new((Join-Path $DataDir 'restore.lock'), 'OpenOrCreate', 'ReadWrite', 'None', 1, [IO.FileOptions]::DeleteOnClose)) }
     catch { Finish 'STOP' 'another restore is running, or the data folder is not writable; nothing was changed' }
     try {
-        New-Item -ItemType Directory -Path $work, $old | Out-Null
+        New-Item -ItemType Directory -Path $work, $old, $undone | Out-Null
         foreach ($name in $dbDataFiles) {
             $source = Join-Path $Backup $name
             if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination $work }
@@ -288,7 +291,7 @@ function Restore-Backup {
         }
         $now = $null
         try { $now = Read-Db (Join-Path $peek $dbName) } catch { }
-        Say "Applied migrations (current): $(if ($now) { "$(@($now.rows).Count), newest $(@($now.rows)[-1].version)" } else { 'could not be read' })"
+        Say "Applied migrations (current): $(if (-not $hadDb) { 'no current database' } elseif ($now) { "$(@($now.rows).Count), newest $(@($now.rows)[-1].version)" } else { 'could not be read' })"
         $kept = Read-MeetingIds $staged
         if (-not $kept) { Finish 'STOP' "the backup's meetings could not be read; nothing was changed" }
         $current = Read-MeetingIds (Join-Path $peek $dbName)
@@ -329,7 +332,7 @@ function Restore-Backup {
             Remove-Item -LiteralPath $saved -Recurse -Force -ErrorAction SilentlyContinue
             throw "could not save the current database, nothing was changed: $reason"
         }
-        Say "Current database saved to: $saved"
+        Say $(if ($hadDb) { "Current database saved to: $saved" } else { "There was no current database to save; any leftover files are in: $saved" })
 
         try {
             foreach ($name in $dbAllFiles) {
@@ -344,9 +347,8 @@ function Restore-Backup {
         } catch {
             $reason = $_.Exception.Message
             $failed = @()
+            $keepWork = $true # Until everything is back, $old may hold the only originals here.
             # Only files whose original is safely in $old, or that had no original, are ours to remove.
-            $undone = Join-Path $work 'undone'
-            New-Item -ItemType Directory -Path $undone -Force | Out-Null
             foreach ($name in $dbLast) {
                 $path = Join-Path $DataDir $name
                 $original = Join-Path $old $name
@@ -360,17 +362,19 @@ function Restore-Backup {
                 } catch { $failed += "${name}: $($_.Exception.Message)" }
             }
             if ($failed) {
-                $keepWork = $true
                 Say 'DO NOT START MEETILY: the data folder now holds a mix of old and restored files.'
                 $failed | ForEach-Object { Say "  Could not put back $_" }
                 Say "  The complete current database is in: $saved"
                 throw "restore failed ($reason) and the current database could not be fully put back"
             }
+            $keepWork = $false
             throw "restore failed and the current database was put back: $reason"
         }
         $saved = (Get-Item -LiteralPath $saved -Force).FullName
-        Say 'To undo this restore, run this script with:'
-        Say "  -Mode Restore -Backup $(Quote $saved) -DataDir $(Quote $item.FullName) -BackupRoot $(Quote (Split-Path -Parent $saved)) -ConfirmRestore"
+        if ($hadDb) {
+            Say 'To undo this restore, run this script with:'
+            Say "  -Mode Restore -Backup $(Quote $saved) -DataDir $(Quote $item.FullName) -BackupRoot $(Quote (Split-Path -Parent $saved)) -ConfirmRestore"
+        }
         Finish 'PASS' "backup restored; start a build whose newest migration is $(@($read.rows)[-1].version) (a newer build upgrades the database again, an older one cannot open it)"
     }
     finally {
@@ -410,7 +414,7 @@ try {
         if ($problem) { Finish 'STOP' $problem }
     }
     $db = Join-Path $DataDir $dbName
-    if (-not (Test-Path -LiteralPath $db)) { Finish 'STOP' 'meeting_minutes.sqlite not found (storage may be relocated; ask the user)' }
+    if ($Mode -ne 'Restore' -and -not (Test-Path -LiteralPath $db)) { Finish 'STOP' 'meeting_minutes.sqlite not found (storage may be relocated; ask the user)' }
 
     if ($Mode -eq 'Restore') { Restore-Backup }
 
