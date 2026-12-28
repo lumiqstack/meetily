@@ -14,6 +14,7 @@ on:
       - 'vendor/**'
       - 'tests/whisper-native/**'
       - 'scripts/windows/**'
+      - 'tests/windows/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/windows-tests.yml'
@@ -224,3 +225,6 @@ jobs:
           ) | Set-Content -Path $log
           Check 'after mode passes' 0 @('-Mode', 'After', '-DataDir', $old, '-LogFile', $log, '-Since', (Get-Date).AddHours(-1).ToString('o'))
 
+      - name: Restore puts a backup back, or refuses
+        shell: pwsh
+        run: pwsh -File tests/windows/meetily-check-restore.ps1

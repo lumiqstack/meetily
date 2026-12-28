@@ -93,7 +93,60 @@ header, keep it.
 
 ## Undoing the upgrade (only if the user asks)
 
-The previous build cannot open the upgraded database. To go back, the user
-must restore the backup folder printed in step 2 (database and its `-wal` and
-`-shm` files) while Meetily is closed. Meetings recorded after the upgrade are
-not in that backup. Do not do this yourself; tell the user.
+The previous build cannot open the upgraded database. To go back to it, first
+restore the backup made in step 2.
+
+**Meetings added after that backup will be missing from the restored database,
+and later changes to older meetings (titles, tags, summaries) are undone.**
+Tell the user this before you start.
+
+Run these from an up-to-date `main` checkout: older copies of the script have
+no `Restore` mode. Close Meetily first; the script refuses to run while it is
+open.
+
+If Meetily's data was moved in its storage settings (or with
+`MEETILY_DATA_DIR`), add `-DataDir "<that folder>"` to both commands. The
+script stops and prints the folder if it is needed.
+
+1. Check the backup. This changes nothing:
+
+   ```powershell
+   pwsh -File scripts\windows\meetily-check.ps1 -Mode Restore -Backup "<backup folder printed in step 2>"
+   ```
+
+   Without `-Backup` it lists the backup folders and stops.
+
+   - `VERDICT: READY`: show the user the summary, including how many meetings
+     will be missing, and ask: **"OK to restore this backup?"** Wait for a yes.
+   - `VERDICT: STOP` or `SCRIPT ERROR`: STOP. The database was not replaced.
+
+2. Restore it:
+
+   ```powershell
+   pwsh -File scripts\windows\meetily-check.ps1 -Mode Restore -Backup "<backup folder printed in step 2>" -ConfirmRestore
+   ```
+
+   `VERDICT: PASS` means the old database is back. The database it replaced is
+   kept in a `...-before-restore` folder beside the other backups, and the
+   summary prints the options that put it back. After undoing a restore, start
+   the newer build instead.
+
+   `SCRIPT ERROR` with `DO NOT START MEETILY`: leave Meetily closed and STOP.
+   The summary names the folder that holds the complete current database.
+
+3. Start the **older** build. The new build would upgrade the database again.
+
+**Backups made before the script saved `SHA256SUMS.txt`:** the check stops and
+asks for `-BackupHash`. Copy the 16-character codes that step 2 printed after
+`meeting_minutes.sqlite` and, if it is listed, `meeting_minutes.sqlite-wal`
+(not `-shm`), and add them to both commands:
+
+```powershell
+-BackupHash "<.sqlite code>,<.sqlite-wal code>"
+```
+
+Only the database is restored. Settings files stay as they are; the old ones
+are in the backup folder. Recordings are not touched, so the audio of the
+missing meetings is still on disk, but Meetily no longer links it to a meeting.
+Do not remove "Leftover folders from deleted meetings" in Meetily's storage
+settings while the user may still want those meetings back.
