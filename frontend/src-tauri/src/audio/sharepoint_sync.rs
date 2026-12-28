@@ -283,7 +283,7 @@ pub(crate) fn file_url_key(file_url: &str) -> String {
     percent_decode_component(file).to_lowercase()
 }
 
-/// Recordings being imported right now, by identity key.
+/// Recordings being imported right now, by a key all parts of one share.
 static CLAIMED_RECORDINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Keeps a scan and a recap sync from importing the same recording at once:
@@ -293,7 +293,7 @@ pub(crate) struct RecordingClaim(String);
 
 /// `None` while the other one holds the recording.
 pub(crate) fn claim_recording(link: &str) -> Option<RecordingClaim> {
-    let key = super::teams_recap::meeting_identity_key(link);
+    let key = MeetingSource::live_key(link);
     let mut claimed = CLAIMED_RECORDINGS.lock().unwrap_or_else(|e| e.into_inner());
     if claimed.contains(&key) {
         return None;
@@ -635,8 +635,9 @@ pub(super) async fn fetch_media_bytes(
                 ))
             }
             RedirectVerdict::Follow => {
-                // Never again once the chain has left the first host.
-                send_cookies = send_cookies && next.host_str() == current.host_str();
+                // Never again once the chain has left the first origin, which
+                // includes a step down to http.
+                send_cookies = send_cookies && next.origin() == current.origin();
                 current = next;
             }
         }
@@ -2150,6 +2151,9 @@ mod tests {
         let claim = claim_recording(file).unwrap();
         assert!(claim_recording(recap).is_none());
         assert!(claim_recording("https://h/claims/c.mp4").is_some());
+        let part = |n: &str| format!("https://h/claims/Long-20261016_150059-Meeting Recording{n}.mp4");
+        let _first = claim_recording(&part("")).unwrap();
+        assert!(claim_recording(&part(" 2")).is_none());
         drop(claim);
         assert!(claim_recording(recap).is_some());
     }

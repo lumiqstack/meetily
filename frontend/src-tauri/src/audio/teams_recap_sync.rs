@@ -20,6 +20,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use log::{info, warn};
 use crate::audio::sharepoint_transcript::{MeetingFile, TranscriptFetcher};
+use crate::database::repositories::meeting_sources::MeetingSource;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -376,9 +377,10 @@ fn scan_window_start(state: &TeamsRecapSyncState, now: DateTime<Utc>) -> DateTim
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
     {
         let overlap = last.with_timezone(&Utc) - Duration::days(OVERLAP_DAYS);
-        // A transcript that stays out of reach is not asked for forever.
+        // A transcript that stays out of reach is not asked for forever. The
+        // list goes by calendar slot, which can be earlier than the recording.
         let retry = crate::summary::commands::listed_instant(state.retry_from.as_deref())
-            .filter(|start| now - *start <= Duration::days(DEFAULT_BACKFILL_DAYS));
+            .map(|start| (start - Duration::days(1)).max(now - Duration::days(DEFAULT_BACKFILL_DAYS)));
         return [midnight(&state.look_back_to), retry].into_iter().flatten().fold(overlap, DateTime::min);
     }
     midnight(&state.since_date).unwrap_or(now - Duration::days(DEFAULT_BACKFILL_DAYS))
@@ -470,6 +472,18 @@ pub const fn sync_available() -> bool {
 
 static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// How a recap ends whose stand-in the user deleted: a late recap must not
+/// bring the meeting back. `None` when the recap may be written.
+async fn settled_by_deletion(pool: &sqlx::SqlitePool, stand_in: Option<&StandIn>) -> Option<Outcome> {
+    use crate::database::repositories::meeting::MeetingsRepository;
+    let meeting_id = &stand_in?.meeting_id;
+    match MeetingsRepository::get_meeting_metadata(pool, meeting_id).await {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(Outcome::Covered),
+        Err(e) => Some(Outcome::Failed(format!("Failed to load meeting {meeting_id}: {e}"))),
+    }
+}
+
 async fn import_candidate<R: Runtime>(
     app: &AppHandle<R>,
     pool: &sqlx::SqlitePool,
@@ -489,13 +503,9 @@ async fn import_candidate<R: Runtime>(
     if seen_before.is_none() && is_final_stand_in(known.without_recap.get(&key), listed_start) {
         return Outcome::Covered;
     }
-    if let Some(stand_in) = known.without_recap.get(&key).filter(|_| seen_before.is_none()) {
-        // Deleted since: a late recap must not bring the meeting back.
-        match crate::database::repositories::meeting::MeetingsRepository::get_meeting_metadata(pool, &stand_in.meeting_id).await {
-            Ok(Some(_)) => {}
-            Ok(None) => return Outcome::Covered,
-            Err(e) => return Outcome::Failed(format!("Failed to load meeting {}: {e}", stand_in.meeting_id)),
-        }
+    let stand_in = known.without_recap.get(&key).filter(|_| seen_before.is_none());
+    if let Some(settled) = settled_by_deletion(pool, stand_in).await {
+        return settled;
     }
     // A recap the sync holds is written again, unchanged, when its meeting is
     // not dated by the recap's row, so the meeting and its note move to when it
@@ -532,6 +542,10 @@ async fn import_candidate<R: Runtime>(
         return Outcome::Skipped;
     }
 
+    // Again, because the read can take minutes.
+    if let Some(settled) = settled_by_deletion(pool, stand_in).await {
+        return settled;
+    }
     let persisted = match crate::summary::commands::persist_recap_from_link(
         app,
         pool,
@@ -601,23 +615,27 @@ impl<R: Runtime> RecapImporter for WindowImporter<'_, R> {
     }
 }
 
+/// When a listed meeting took place: by its row, else by its file's stamp.
+fn meeting_start(candidate: &RecapCandidate) -> Option<DateTime<Utc>> {
+    crate::summary::commands::listed_instant(candidate.started_at.as_deref()).or_else(|| {
+        let link = crate::audio::teams_recap::validate_recap_url(&candidate.recap_url).ok()?;
+        let recording = crate::audio::teams_recap::recording_metadata(&link)?;
+        Some(crate::audio::import::resolve_meeting_date("", None, Some(&recording.recorded_at)))
+    })
+}
+
 /// Whether Teams has no recap to give for a listed meeting: it opened without
 /// one, or did not open, although it is overdue. A recap the sync holds from an
 /// earlier read is not missing.
 fn lacks_recap(known: &TeamsRecapSyncState, candidate: &RecapCandidate, missed: &Outcome, now: DateTime<Utc>) -> bool {
-    use crate::audio::teams_recap::{meeting_identity_key, recording_metadata, validate_recap_url};
+    use crate::audio::teams_recap::{meeting_identity_key, validate_recap_url};
     if !matches!(missed, Outcome::NotReady | Outcome::NotOpened(_)) {
         return false;
     }
     let Ok(link) = validate_recap_url(&candidate.recap_url) else {
         return false;
     };
-    let start = crate::summary::commands::listed_instant(candidate.started_at.as_deref()).or_else(|| {
-        recording_metadata(&link).map(|recording| {
-            crate::audio::import::resolve_meeting_date("", None, Some(&recording.recorded_at))
-        })
-    });
-    !known.imported.contains_key(&meeting_identity_key(link.as_str())) && recap_is_overdue(start, now)
+    !known.imported.contains_key(&meeting_identity_key(link.as_str())) && recap_is_overdue(meeting_start(candidate), now)
 }
 
 /// A sync ends when this many recaps in a row found no connection, after a
@@ -728,13 +746,16 @@ async fn import_without_recap<R: Runtime>(
     }
 
     let Some(_claim) = crate::audio::sharepoint_sync::claim_recording(link.as_str()) else {
-        info!("[recap-sync] no recap, and a SharePoint scan is importing the recording");
-        return missed;
+        return transcript_failure(&missed, &anyhow!("Meetily is importing its recording now."));
     };
     let file = MeetingFile::from_recap_link(&link);
     let recording = teams_recap::recording_metadata(&link);
     let recorded_at = recording.as_ref().map(|metadata| metadata.recorded_at.as_str());
     let listed_start = candidate.started_at.as_deref();
+    let held_before = match MeetingSource::find_meeting_by_identity(pool, &key).await {
+        Ok(held) => held.is_some(),
+        Err(e) => return Outcome::Failed(format!("Failed to check for an existing meeting: {e}")),
+    };
     let possible_duplicate =
         match find_meeting_without_recap(pool, &candidate.title, link.as_str(), recorded_at, listed_start).await {
             Ok(MeetingWithoutRecap::Held(meeting_id)) => {
@@ -747,6 +768,16 @@ async fn import_without_recap<R: Runtime>(
                     crate::audio::sharepoint_sync::mark_imported_public(app, file.url.as_str());
                 }
                 hold(meeting_id);
+                return Outcome::Covered;
+            }
+            // Imported once and in no meeting now: the user deleted it. A
+            // meeting that just gave the recording up for another is not that.
+            Ok(MeetingWithoutRecap::New { .. })
+                if !held_before
+                    && file.as_ref().is_some_and(|file| {
+                        crate::audio::sharepoint_sync::is_marked_imported(app, file.url.as_str())
+                    }) =>
+            {
                 return Outcome::Covered;
             }
             Ok(MeetingWithoutRecap::New { possible_duplicate }) => possible_duplicate,
@@ -913,8 +944,7 @@ pub async fn sync_recaps<R: Runtime>(app: &AppHandle<R>) -> Result<RecapSyncRepo
         };
         info!("[recap-sync] without a recap {}: {}", index + 1, outcome.label());
         if matches!(outcome, Outcome::Failed(_)) {
-            let start = crate::summary::commands::listed_instant(candidate.started_at.as_deref());
-            retry_from = [retry_from, start].into_iter().flatten().min();
+            retry_from = [retry_from, meeting_start(candidate)].into_iter().flatten().min();
         }
         report.tally(&candidate.title, outcome);
     }
@@ -1091,9 +1121,11 @@ mod tests {
     fn a_meeting_whose_transcript_failed_is_listed_again_for_30_days() {
         let mut state = TeamsRecapSyncState::default();
         state.complete(at("2026-12-26T10:00:00Z"), Some(at("2026-12-02T15:00:00Z")));
-        assert_eq!(scan_window_start(&state, at("2026-12-27T10:00:00Z")), at("2026-12-02T15:00:00Z"));
+        // A day earlier, as the list goes by calendar slot.
+        assert_eq!(scan_window_start(&state, at("2026-12-27T10:00:00Z")), at("2026-12-01T15:00:00Z"));
         assert_eq!(*state.chosen_date(), None, "it is not a date the user chose");
-        assert_eq!(scan_window_start(&state, at("2027-01-02T10:00:00Z")), at("2026-12-19T10:00:00Z"));
+        // Past 30 days, younger ones that failed too are still listed.
+        assert_eq!(scan_window_start(&state, at("2027-01-05T10:00:00Z")), at("2026-12-06T10:00:00Z"));
         state.complete(at("2026-12-27T10:00:00Z"), None);
         assert_eq!(scan_window_start(&state, at("2026-12-27T11:00:00Z")), at("2026-12-20T10:00:00Z"));
     }
@@ -1292,6 +1324,20 @@ mod tests {
             transcript_failure(&Outcome::NotOpened("Teams did not open this recap within 60 seconds.".into()), &error),
             Outcome::Failed("Teams did not open this recap within 60 seconds. Its transcript was not imported either: SharePoint returned 403".into())
         );
+    }
+
+    #[tokio::test]
+    async fn a_late_recap_does_not_bring_a_deleted_meeting_back() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let stand_in = StandIn { meeting_id: "m".into(), checked_at: None };
+        assert_eq!(settled_by_deletion(&pool, None).await, None);
+        assert_eq!(settled_by_deletion(&pool, Some(&stand_in)).await, Some(Outcome::Covered));
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES ('m', 'T', '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(settled_by_deletion(&pool, Some(&stand_in)).await, None);
     }
 
     /// Plays back each title's outcomes in turn and notes what it was asked.

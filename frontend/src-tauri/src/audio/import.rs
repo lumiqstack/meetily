@@ -1846,6 +1846,10 @@ async fn run_url_import<R: Runtime>(
 
     let is_transcript = mode.as_deref() == Some("transcript");
 
+    // Keeps the recap sync from importing this meeting's transcript meanwhile.
+    // An import that was asked for goes on when it cannot have the claim.
+    let _claim = super::sharepoint_sync::claim_recording(&url);
+
     // Journal the job before any long-running phase: a crash during login,
     // download, or transcript fetch must surface an interrupted notice on the
     // next launch, and retry needs the original URL + mode (there is no local

@@ -412,7 +412,8 @@ pub(crate) enum MeetingWithoutRecap {
 
 /// The same rules a recap attaches by, so one that appears later finds the
 /// meeting this names. As with a recap, a live recording is tied to the file,
-/// so that a SharePoint scan does not import it.
+/// so that a SharePoint scan does not import it. One with no transcript does
+/// not count as holding the meeting, by the same rule a scan goes by.
 pub(crate) async fn find_meeting_without_recap(
     pool: &sqlx::SqlitePool,
     title: &str,
@@ -424,6 +425,12 @@ pub(crate) async fn find_meeting_without_recap(
     Ok(match find_recap_target(pool, source_url, &facts).await? {
         RecapTarget::Known(meeting) => MeetingWithoutRecap::Held(meeting.id),
         RecapTarget::Live(meeting) => {
+            let (_, segments) = MeetingsRepository::get_meeting_transcripts_paginated(pool, &meeting.id, 1, 0)
+                .await
+                .map_err(|e| format!("Failed to load the transcript of meeting {}: {e}", meeting.id))?;
+            if segments == 0 {
+                return Ok(MeetingWithoutRecap::New { possible_duplicate: true });
+            }
             if link_kind(source_url) == LinkKind::RecapOfFile {
                 claim_live_meeting(pool, &meeting, source_url, recorded_at).await?;
             }
@@ -1391,7 +1398,15 @@ mod recap_target_tests {
         live_meeting(&pool, "live", "Other title", Some("https://teams.microsoft.com/l/meetup-join/19%3Ameeting_abc%40thread.v2/0")).await;
         let link = recap_of_file(thread);
         let start = recap_facts(&link).times[0].to_rfc3339();
-        let found = find_meeting_without_recap(&pool, "Standup", &link, None, Some(&start)).await.unwrap();
+        let find = || find_meeting_without_recap(&pool, "Standup", &link, None, Some(&start));
+        // With nothing transcribed it leaves the recording and transcript free.
+        assert_eq!(find().await.unwrap(), MeetingWithoutRecap::New { possible_duplicate: true });
+        assert!(MeetingSource::live_recording_keys(&pool).await.unwrap().is_empty());
+        sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp) VALUES ('t', 'live', 'hi', '00:00')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let found = find().await.unwrap();
         assert_eq!(found, MeetingWithoutRecap::Held("live".into()));
         let held = MeetingSource::live_recording_keys(&pool).await.unwrap();
         assert_eq!(held.get(&MeetingSource::live_key(file_of_recap())).map(String::as_str), Some("live"));

@@ -100,10 +100,10 @@ struct Track {
 
 /// The transcripts in an answer: under `media.transcripts` when the file was
 /// asked for with them, under `value` when they were listed. `None` when the
-/// answer has neither, so it says nothing about them.
+/// answer has neither or lists something else, so it says nothing about them.
 fn tracks_in(answer: &serde_json::Value) -> Option<Vec<Track>> {
     let list = answer.pointer("/media/transcripts").or_else(|| answer.get("value"))?.as_array()?;
-    Some(list.iter().filter_map(|track| serde_json::from_value(track.clone()).ok()).collect())
+    list.iter().map(|track| serde_json::from_value(track.clone()).ok()).collect()
 }
 
 /// Reads transcripts for one sync. It signs in once per SharePoint host.
@@ -235,7 +235,6 @@ struct JsonTranscript {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonEntry {
-    #[serde(default)]
     text: String,
     #[serde(default)]
     speaker_display_name: Option<String>,
@@ -352,6 +351,7 @@ mod tests {
             "WEBVTT",
             r#"{"error":{"code":"itemNotFound"}}"#,
             r#"{"entries":[]}"#,
+            r#"{"entries":[{"text":"a","startOffset":"00:00:01","endOffset":"00:00:02"},{"words":"b","startOffset":"00:00:02","endOffset":"00:00:03"}]}"#,
             "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\na\n\nsoon --> later\nb",
             r#"{"entries":[{"text":"a","startOffset":"00:00:01","endOffset":"00:00:02"},{"text":"b","startOffset":"soon","endOffset":"later"}]}"#,
         ] {
@@ -449,9 +449,11 @@ mod tests {
         let (base, _) = serve(vec![(ITEM, 200, r#"{"media":{"transcripts":[]}}"#.into())]);
         assert!(fetch_with(&file_on(&base), "").await.unwrap().is_none());
 
-        let (base, _) = serve(vec![("/", 200, r#"{"id":"I"}"#.into())]);
-        let error = fetch_with(&file_on(&base), "").await.unwrap_err();
-        assert!(format!("{error:#}").contains("unknown format"), "{error:#}");
+        for unknown in [r#"{"id":"I"}"#, r#"{"value":[{"id":7}]}"#] {
+            let (base, _) = serve(vec![("/", 200, unknown.into())]);
+            let error = fetch_with(&file_on(&base), "").await.unwrap_err();
+            assert!(format!("{error:#}").contains("unknown format"), "{error:#}");
+        }
 
         let (base, _) = serve(vec![("/", 403, "denied".into())]);
         let error = fetch_with(&file_on(&base), "").await.unwrap_err();
