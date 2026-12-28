@@ -843,13 +843,15 @@ pub(crate) mod windows {
                                 unsafe { args.Uri(&mut uri)? };
                                 let uri = take_pwstr(uri);
                                 let scheme = uri.split(':').next().unwrap_or("");
-                                if scheme.eq_ignore_ascii_case("msteams")
-                                    || scheme.eq_ignore_ascii_case("ms-teams")
-                                {
+                                if super::super::sharepoint::is_teams_app_scheme(scheme) {
                                     unsafe { args.SetCancel(true)? };
                                     log::info!(
-                                        "Blocked Teams desktop-app handoff during recap import"
+                                        "Blocked Teams desktop-app handoff during recap import ({scheme})"
                                     );
+                                } else {
+                                    // Not blocked: a sign-in may need its app.
+                                    // The scheme alone, as links can hold tokens.
+                                    log::info!("The Teams window opened another app ({scheme})");
                                 }
                             }
                             Ok(())
