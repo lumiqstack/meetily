@@ -228,3 +228,7 @@ jobs:
       - name: Restore puts a backup back, or refuses
         shell: pwsh
         run: pwsh -File tests/windows/meetily-check-restore.ps1
+
+      - name: Rebuild script updates, builds, or stops safely
+        shell: pwsh
+        run: pwsh -File tests/windows/rebuild.ps1
