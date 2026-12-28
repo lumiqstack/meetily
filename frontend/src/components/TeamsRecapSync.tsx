@@ -22,6 +22,7 @@ export interface LastListingView {
   windowStart: string;
   listed: number;
   synced: number;
+  noAccess: number;
   pending: number;
   notReady: number;
   error: string | null;
@@ -38,6 +39,7 @@ interface RecapSyncReport {
   notReady: number;
   transcripts: number;
   covered: number;
+  noAccess: number;
   failed: { title: string; error: string }[];
   unread: number;
   possibleDuplicates: string[];
@@ -66,6 +68,7 @@ export function describeSyncReport(report: RecapSyncReport): string {
   ];
   if (report.transcripts > 0) parts.push(`${report.transcripts} from ${report.transcripts === 1 ? 'its transcript' : 'their transcripts'}`);
   if (report.notReady > 0) parts.push(`${report.notReady} not ready yet`);
+  if (report.noAccess > 0) parts.push(`${report.noAccess} you have no access to`);
   if (report.failed.length > 0) parts.push(`${report.failed.length} failed`);
   if (report.unread > 0) parts.push(`${report.unread} not read`);
   const counts = `${report.scanned} scanned: ${parts.join(', ')}.`;
@@ -105,6 +108,7 @@ export function describeLastListing(
     `${last.synced} already synced`,
     `${last.pending} pending`,
   ];
+  if (last.noAccess > 0) parts.push(`${last.noAccess} you have no access to`);
   if (last.notReady > 0) parts.push(`${last.notReady} without a recap yet`);
   const counts = `${when}: ${parts.join(', ')}.`;
   if (!last.endedEarlyAt) return counts;
