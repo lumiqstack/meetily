@@ -12,7 +12,8 @@ pub const LIVE_RECORDING_SOURCE: &str = "live-recording";
 /// creates the meeting; read when exporting its Obsidian note.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, FromRow)]
 pub struct MeetingSource {
-    /// `sharepoint`, `url`, `teams-transcript`, `copilot-recap` or `file`, or
+    /// `sharepoint`, `url`, `teams-transcript` (from a link, or from the recap
+    /// sync when Teams has no recap), `copilot-recap` or `file`, or
     /// [`LIVE_RECORDING_SOURCE`] for a live recording a recap or file attached to.
     pub import_source: String,
     pub recording_url: Option<String>,

@@ -60,6 +60,19 @@ Use this checklist on Windows, signed in to Teams in Meetily's recap window (the
 - Press `Sync Teams recaps`: recaps that earlier syncs missed since that date are imported, and the ones already synced are not opened again. The field is empty afterwards.
 - A date inside the usual window (7 days before the last sync) changes nothing.
 
+## Meetings Without A Recap
+
+- Have a meeting that was transcribed and took place more than a day ago, and whose recap shows no AI summary. Sync: the toast counts it as `from its transcript`. The meeting appears with the speakers' names, under the date it took place, and `transcript.vtt` or `teams-transcript.json` in its folder. The log has `no recap, transcript imported`.
+- The pipeline summarizes it like any other meeting, so a paused pipeline leaves it without a summary. Its note appears in the vault once it is summarized, with `import_source: teams-transcript`.
+- A recap Teams does not open, also on its second read, is replaced the same way.
+- A meeting less than a day old still counts as not ready, and nothing is imported for it.
+- A meeting without a recap that Meetily recorded live or imported from SharePoint gets no second meeting. It counts as unchanged.
+- Sync again: it counts as unchanged, and `Check recap list` counts it as already synced. Delete the meeting and sync: it does not come back.
+- When Teams writes the recap later, the next sync attaches it to the same meeting: one note, transcript kept, recap as the summary. A sync stops looking for it once it has looked a week after the meeting.
+- A meeting with neither recap nor transcript stays not ready. One whose transcript you may not open counts as failed, with both reasons.
+- After the sync, a SharePoint scan does not import the recording of a meeting made from its transcript.
+- SharePoint may ask you to sign in, in its own window, after the Teams window has closed.
+
 ## Recap Changed In Teams
 
 - Edit a recap in Teams and sync: one updated, the note is overwritten at the same file name.
@@ -78,13 +91,13 @@ Use this checklist on Windows, signed in to Teams in Meetily's recap window (the
 - A recap without a connection for 5 minutes logs `no connection`, and is tried once more after the others. After 3 of them in a row the sync ends with `Teams recap sync stopped: no connection to Teams` and says how many recaps were not read. The last sync date stays as it was. Sync again with the network back: they import, and the others stay unchanged.
 - A Teams window that does not open is tried 3 times. Each failed try logs `The sign-in window did not open (try N of 3)` with the reason. When all 3 fail, the toast includes `Meetily could not open its sign-in window` and nothing is imported. When the cause is gone, the next sync works without a restart.
 - Point the vault at a missing folder and press `Sync Teams recaps`: the sync refuses before reading Teams, with the same message as the link import.
-- A recap with no AI notes yet counts as not ready on every sync until Teams finishes it, then counts as new. No window appears for it. It takes about 2 minutes, or 3 if it is the sync's first recap, and the log shows `Teams recap: open after N s, but no AI summary within N s`, with what is missing, such as `no AI summary tab`.
+- A recap with no AI notes yet counts as not ready until Teams finishes it, then counts as new. After a day its meeting's transcript is imported instead. No window appears for it. It takes about 2 minutes, or 3 if it is the sync's first recap, and the log shows `Teams recap: open after N s, but no AI summary within N s`, with what is missing, such as `no AI summary tab`.
 - Delete an imported meeting in Meetily and sync: an unchanged recap stays skipped and does not bring the meeting back.
 
 ## Privacy And Diagnostics
 
 - The log's `[recap-list]` and `[recap-sync]` lines hold states, counts, and meeting titles or error messages on failures. They never hold recap text or recap links. A `Teams recap state: waiting on …` line holds a page's host and path with ids masked, never its query.
-- `teams_recap_sync.json` holds the since date, the last sync date, and for each recap its key, meeting id, time and content hash. It holds no recap text.
+- `teams_recap_sync.json` holds the since date, the last sync date, and for each recap its key, meeting id, time and content hash. Under `withoutRecap` it holds the key and meeting id of each meeting Teams had no recap for. It holds no recap text and no transcript.
 
 ## Live Recordings
 

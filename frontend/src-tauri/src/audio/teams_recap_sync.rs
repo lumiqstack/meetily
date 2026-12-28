@@ -10,10 +10,16 @@
 //! `teams_recap_list`, which is where Teams may ask the user to pick their
 //! account, and then every listed recap. So Teams starts and signs in once per
 //! sync. Rows listed without a recap link count as not ready.
+//!
+//! When Teams still has no recap a day after a meeting, or does not open it,
+//! the sync imports the meeting's transcript instead, and the pipeline
+//! summarizes it like any other. A recap that appears later attaches to that
+//! meeting.
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use log::{info, warn};
+use crate::audio::sharepoint_transcript::{MeetingFile, TranscriptFetcher};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -35,6 +41,9 @@ const OVERLAP_DAYS: i64 = 7;
 /// 2026-11-07 a sync opened again the 23 recaps it held, for 13 of its 18
 /// minutes, and none showed a change since the sync 13 hours before.
 const FINAL_AFTER_HOURS: i64 = 24;
+/// How long after its meeting a recap Teams had none for is still looked for,
+/// once Meetily holds the meeting anyway. Each look takes about 2 minutes.
+const LATE_RECAP_DAYS: i64 = 7;
 pub const PROGRESS_EVENT: &str = "teams-recap-sync-progress";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -68,6 +77,20 @@ pub struct TeamsRecapSyncState {
     /// Identity key -> what was written for it.
     #[serde(default)]
     pub imported: HashMap<String, ImportedRecap>,
+    /// Identity key -> the meeting that stands in for a recap Teams had none
+    /// of: made from the transcript, or in Meetily already. Its recap moves the
+    /// key to `imported`.
+    #[serde(default)]
+    pub without_recap: HashMap<String, StandIn>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandIn {
+    pub meeting_id: String,
+    /// RFC 3339, when Teams last showed that it has no recap.
+    #[serde(default)]
+    pub checked_at: Option<String>,
 }
 
 /// What the settings panel shows.
@@ -139,10 +162,14 @@ impl LastListing {
         }
     }
 
-    /// Counted against the recaps synced so far, so a sync after the check
-    /// moves its recaps from pending to synced.
-    fn view(&self, imported: &HashMap<String, ImportedRecap>) -> LastListingView {
-        let synced = self.keys.iter().filter(|key| imported.contains_key(*key)).count();
+    /// Counted against the meetings synced so far, with a recap or without, so
+    /// a sync after the check moves its recaps from pending to synced.
+    fn view(&self, state: &TeamsRecapSyncState) -> LastListingView {
+        let synced = self
+            .keys
+            .iter()
+            .filter(|key| state.imported.contains_key(*key) || state.without_recap.contains_key(*key))
+            .count();
         LastListingView {
             read_at: self.read_at.clone(),
             window_start: self.window_start.clone(),
@@ -200,6 +227,10 @@ pub struct RecapSyncReport {
     /// so not opened.
     pub kept: usize,
     pub not_ready: usize,
+    /// Meetings without a recap, imported from their transcript.
+    pub transcripts: usize,
+    /// Meetings without a recap that Meetily held already.
+    pub covered: usize,
     pub failed: Vec<RecapSyncFailure>,
     /// Recaps left for the next sync because the connection to Teams was lost.
     pub unread: usize,
@@ -226,6 +257,10 @@ enum Outcome {
     /// not opened.
     Kept,
     NotReady,
+    /// Teams has no recap, so the meeting was made from its transcript.
+    Transcript { possible_duplicate: bool },
+    /// Teams has no recap, and Meetily holds the meeting already.
+    Covered,
     /// Teams did not open the recap in time. The sync tries it once more after
     /// the others, then counts it failed with this message.
     NotOpened(String),
@@ -244,6 +279,8 @@ impl Outcome {
             Outcome::Skipped => "unchanged",
             Outcome::Kept => "kept, not opened",
             Outcome::NotReady => "not ready",
+            Outcome::Transcript { .. } => "no recap, transcript imported",
+            Outcome::Covered => "no recap, meeting already here",
             Outcome::NotOpened(_) => "not open",
             Outcome::Offline(_) => "no connection",
             Outcome::Failed(_) => "failed",
@@ -378,6 +415,24 @@ fn keeps_unopened(held: Option<&ImportedRecap>, listed_start: Option<&str>, need
         .is_ok_and(|read| read.with_timezone(&Utc) - start >= Duration::hours(FINAL_AFTER_HOURS))
 }
 
+/// Whether enough time has passed since a meeting to take a missing recap for
+/// one that is not coming. Without a known start there is nothing to wait for.
+fn recap_is_overdue(start: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    start.map_or(true, |start| now - start >= Duration::hours(FINAL_AFTER_HOURS))
+}
+
+/// Whether a sync looked for the recap this meeting stands in for long enough
+/// after it took place. A meeting listed without a start is always looked for.
+fn is_final_stand_in(held: Option<&StandIn>, listed_start: Option<&str>) -> bool {
+    let checked = held
+        .and_then(|held| held.checked_at.as_deref())
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok());
+    let (Some(checked), Some(start)) = (checked, crate::summary::commands::listed_instant(listed_start)) else {
+        return false;
+    };
+    checked.with_timezone(&Utc) - start >= Duration::days(LATE_RECAP_DAYS)
+}
+
 /// A recap Teams opened without an AI summary may still be in the works, so it
 /// stays unrecorded and the next sync retries it. One that did not open gets
 /// another read this sync. Any other miss failed, and the report says why.
@@ -409,7 +464,7 @@ static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn import_candidate<R: Runtime>(
     app: &AppHandle<R>,
     pool: &sqlx::SqlitePool,
-    known: &HashMap<String, ImportedRecap>,
+    known: &TeamsRecapSyncState,
     candidate: &RecapCandidate,
     reader: &mut crate::audio::teams_recap::RecapReader<R>,
 ) -> Outcome {
@@ -421,7 +476,10 @@ async fn import_candidate<R: Runtime>(
     let key = crate::audio::teams_recap::meeting_identity_key(source_url);
     let recording = crate::audio::teams_recap::recording_metadata(&validated);
     let listed_start = candidate.started_at.as_deref();
-    let seen_before = known.get(&key);
+    let seen_before = known.imported.get(&key);
+    if seen_before.is_none() && is_final_stand_in(known.without_recap.get(&key), listed_start) {
+        return Outcome::Covered;
+    }
     // A recap the sync holds is written again, unchanged, when its meeting is
     // not dated by the recap's row, so the meeting and its note move to when it
     // took place.
@@ -473,6 +531,7 @@ async fn import_candidate<R: Runtime>(
     };
 
     if let Err(e) = update_state(app, |state| {
+        state.without_recap.remove(&key);
         state.imported.insert(
             key,
             ImportedRecap {
@@ -493,13 +552,18 @@ trait RecapImporter {
     /// Before each recap: how many recaps already have their outcome.
     fn starting(&mut self, _settled: usize, _total: usize, _candidate: &RecapCandidate) {}
     async fn import(&mut self, candidate: &RecapCandidate) -> Outcome;
+    /// Whether the meeting's transcript should stand in for a recap that ended
+    /// like this.
+    fn wants_transcript(&self, _candidate: &RecapCandidate, _missed: &Outcome) -> bool {
+        false
+    }
 }
 
 /// Reads each recap in the sync's Teams window and reports progress.
 struct WindowImporter<'a, R: Runtime> {
     app: &'a AppHandle<R>,
     pool: &'a sqlx::SqlitePool,
-    known: &'a HashMap<String, ImportedRecap>,
+    known: &'a TeamsRecapSyncState,
     reader: &'a mut crate::audio::teams_recap::RecapReader<R>,
 }
 
@@ -514,6 +578,29 @@ impl<R: Runtime> RecapImporter for WindowImporter<'_, R> {
     async fn import(&mut self, candidate: &RecapCandidate) -> Outcome {
         import_candidate(self.app, self.pool, self.known, candidate, &mut *self.reader).await
     }
+
+    fn wants_transcript(&self, candidate: &RecapCandidate, missed: &Outcome) -> bool {
+        lacks_recap(self.known, candidate, missed, Utc::now())
+    }
+}
+
+/// Whether Teams has no recap to give for a listed meeting: it opened without
+/// one, or did not open, although it is overdue. A recap the sync holds from an
+/// earlier read is not missing.
+fn lacks_recap(known: &TeamsRecapSyncState, candidate: &RecapCandidate, missed: &Outcome, now: DateTime<Utc>) -> bool {
+    use crate::audio::teams_recap::{meeting_identity_key, recording_metadata, validate_recap_url};
+    if !matches!(missed, Outcome::NotReady | Outcome::NotOpened(_)) {
+        return false;
+    }
+    let Ok(link) = validate_recap_url(&candidate.recap_url) else {
+        return false;
+    };
+    let start = crate::summary::commands::listed_instant(candidate.started_at.as_deref()).or_else(|| {
+        recording_metadata(&link).map(|recording| {
+            crate::audio::import::resolve_meeting_date("", None, Some(&recording.recorded_at))
+        })
+    });
+    !known.imported.contains_key(&meeting_identity_key(link.as_str())) && recap_is_overdue(start, now)
 }
 
 /// A sync ends when this many recaps in a row found no connection, after a
@@ -534,16 +621,18 @@ fn offline_in_a_row(before: usize, outcome: &Outcome) -> usize {
 /// Import every candidate in order, then once more each one that did not open.
 /// On 2026-11-07 the first 7 recaps of a sync never opened and the 23 after
 /// them all did. Without a connection it stops, and the recaps that have no
-/// outcome yet count as unread.
-async fn import_all(
-    candidates: &[RecapCandidate],
+/// outcome yet count as unread. Returns the recaps whose meeting's transcript
+/// should be read instead, not yet in the report, with how each one ended.
+async fn import_all<'a>(
+    candidates: &'a [RecapCandidate],
     importer: &mut impl RecapImporter,
     report: &mut RecapSyncReport,
-) {
+) -> Vec<(&'a RecapCandidate, Outcome)> {
     let total = candidates.len();
     let mut settled = 0;
     let mut offline = 0;
     let mut not_opened = Vec::new();
+    let mut without_recap = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
         importer.starting(settled, total, candidate);
         info!("[recap-sync] recap {}/{total}", index + 1);
@@ -551,11 +640,13 @@ async fn import_all(
         info!("[recap-sync] recap {}/{total}: {}", index + 1, outcome.label());
         offline = offline_in_a_row(offline, &outcome);
         if offline == OFFLINE_IN_A_ROW {
-            report.unread = total - settled;
-            return;
+            report.unread = total - settled - without_recap.len();
+            return without_recap;
         }
         if matches!(outcome, Outcome::NotOpened(_) | Outcome::Offline(_)) {
             not_opened.push(candidate);
+        } else if importer.wants_transcript(candidate, &outcome) {
+            without_recap.push((candidate, outcome));
         } else {
             settled += 1;
             report.tally(&candidate.title, outcome);
@@ -569,18 +660,121 @@ async fn import_all(
         info!("[recap-sync] retry {}/{retries}: {}", index + 1, outcome.label());
         offline = offline_in_a_row(offline, &outcome);
         if offline == OFFLINE_IN_A_ROW {
-            report.unread = total - settled;
-            return;
+            report.unread = total - settled - without_recap.len();
+            return without_recap;
         }
-        settled += 1;
-        report.tally(&candidate.title, outcome);
+        if importer.wants_transcript(candidate, &outcome) {
+            without_recap.push((candidate, outcome));
+        } else {
+            settled += 1;
+            report.tally(&candidate.title, outcome);
+        }
     }
+    without_recap
+}
+
+/// Settle a meeting Teams has no recap for: Meetily holds it already, or its
+/// transcript becomes the meeting. Without a transcript the recap ends as it
+/// did. Call only once the sync's Teams window is closed.
+async fn import_without_recap<R: Runtime>(
+    app: &AppHandle<R>,
+    pool: &sqlx::SqlitePool,
+    known: &TeamsRecapSyncState,
+    candidate: &RecapCandidate,
+    missed: Outcome,
+    transcripts: &mut TranscriptFetcher<'_, R>,
+) -> Outcome {
+    use crate::audio::teams_recap;
+    use crate::summary::commands::{find_meeting_without_recap, recap_meeting_date, MeetingWithoutRecap};
+
+    let link = match teams_recap::validate_recap_url(&candidate.recap_url) {
+        Ok(link) => link,
+        Err(e) => return Outcome::Failed(e.to_string()),
+    };
+    let key = teams_recap::meeting_identity_key(link.as_str());
+    // A recap that did not open may still exist, so only one that opened
+    // without a summary counts as looked for.
+    let checked_at = (missed == Outcome::NotReady).then(|| Utc::now().to_rfc3339());
+    let hold = |meeting_id: String| {
+        if let Err(e) = update_state(app, |state| {
+            let held = state.without_recap.entry(key.clone()).or_default();
+            held.meeting_id = meeting_id;
+            held.checked_at = checked_at.or(held.checked_at.take());
+        }) {
+            warn!("[recap-sync] could not record a meeting without a recap: {e}");
+        }
+    };
+    // Also when the meeting was deleted since: a sync does not bring it back.
+    if let Some(held) = known.without_recap.get(&key) {
+        hold(held.meeting_id.clone());
+        return Outcome::Covered;
+    }
+
+    let recording = teams_recap::recording_metadata(&link);
+    let recorded_at = recording.as_ref().map(|metadata| metadata.recorded_at.as_str());
+    let listed_start = candidate.started_at.as_deref();
+    let possible_duplicate =
+        match find_meeting_without_recap(pool, &candidate.title, link.as_str(), recorded_at, listed_start).await {
+            Ok(MeetingWithoutRecap::Held(meeting_id)) => {
+                hold(meeting_id);
+                return Outcome::Covered;
+            }
+            Ok(MeetingWithoutRecap::New { possible_duplicate }) => possible_duplicate,
+            Err(e) => return Outcome::Failed(e),
+        };
+
+    let Some(file) = MeetingFile::from_recap_link(&link) else {
+        info!("[recap-sync] no recap, and the link does not say where the transcript is");
+        return missed;
+    };
+    let transcript = match transcripts.fetch(&file).await {
+        Ok(Some(transcript)) => transcript,
+        Ok(None) => {
+            info!("[recap-sync] no recap, and SharePoint has no transcript either");
+            return missed;
+        }
+        Err(e) => return transcript_failure(&missed, &e),
+    };
+    let saved = crate::audio::import::save_teams_transcript(
+        app,
+        crate::audio::import::TeamsTranscript {
+            title: &candidate.title,
+            url: file.url.as_str(),
+            created_at: recap_meeting_date(&candidate.title, recorded_at, listed_start),
+            cues: &transcript.cues,
+            raw: &transcript.raw,
+            file_name: transcript.file_name,
+        },
+        None,
+    )
+    .await;
+    match saved {
+        Ok(saved) => {
+            hold(saved.meeting_id.clone());
+            // Or the next SharePoint scan would import the recording as well.
+            crate::audio::sharepoint_sync::mark_imported_public(app, file.url.as_str());
+            crate::api::emit_meetings_changed(app, &saved.meeting_id);
+            crate::pipeline::wake();
+            Outcome::Transcript { possible_duplicate }
+        }
+        Err(e) => transcript_failure(&missed, &e),
+    }
+}
+
+/// Neither the recap nor the transcript could be had, with both reasons.
+fn transcript_failure(missed: &Outcome, error: &anyhow::Error) -> Outcome {
+    let recap = match missed {
+        Outcome::NotOpened(why) => why.as_str(),
+        _ => "Teams has no recap of this meeting.",
+    };
+    Outcome::Failed(format!("{recap} Its transcript was not imported either: {error:#}"))
 }
 
 /// Whether the scan window may move on. A sync that read no recap learned
 /// nothing, and may have misread the list, so moving on could lose the rest of
-/// the first sync's backfill for good. Recaps kept unopened do not count: if
-/// Teams stopped opening recaps, moving on could lose the new ones that failed.
+/// the first sync's backfill for good. Recaps kept unopened and meetings
+/// without a recap do not count: if Teams stopped opening recaps, moving on
+/// could lose the new ones that failed.
 fn read_any_recap(report: &RecapSyncReport) -> bool {
     report.new + report.updated + report.skipped > 0
 }
@@ -611,6 +805,13 @@ impl RecapSyncReport {
             Outcome::Skipped => self.skipped += 1,
             Outcome::Kept => self.kept += 1,
             Outcome::NotReady => self.not_ready += 1,
+            Outcome::Transcript { possible_duplicate } => {
+                self.transcripts += 1;
+                if possible_duplicate {
+                    self.possible_duplicates.push(title.to_owned());
+                }
+            }
+            Outcome::Covered => self.covered += 1,
             Outcome::NotOpened(error) | Outcome::Offline(error) | Outcome::Failed(error) => {
                 warn!("[recap-sync] {title}: {error}");
                 self.failed.push(RecapSyncFailure { title: title.to_owned(), error });
@@ -663,9 +864,25 @@ pub async fn sync_recaps<R: Runtime>(app: &AppHandle<R>) -> Result<RecapSyncRepo
     let mut ordered = listing.candidates;
     ordered.sort_by(|a, b| a.started_at.cmp(&b.started_at));
     let total = ordered.len();
-    let mut importer = WindowImporter { app, pool, known: &state.imported, reader: &mut reader };
-    import_all(&ordered, &mut importer, &mut report).await;
+    let mut importer = WindowImporter { app, pool, known: &state, reader: &mut reader };
+    let without_recap = import_all(&ordered, &mut importer, &mut report).await;
+    // The transcripts need the profile this window holds.
     drop(reader);
+    let mut transcripts = TranscriptFetcher::new(app);
+    let settled = total - without_recap.len();
+    for (index, (candidate, missed)) in without_recap.into_iter().enumerate() {
+        let outcome = if report.unread > 0 {
+            missed
+        } else {
+            let _ = app.emit(
+                PROGRESS_EVENT,
+                SyncProgress { done: settled + index, total, current_title: &candidate.title },
+            );
+            import_without_recap(app, pool, &state, candidate, missed, &mut transcripts).await
+        };
+        info!("[recap-sync] without a recap {}: {}", index + 1, outcome.label());
+        report.tally(&candidate.title, outcome);
+    }
     let _ = app.emit(PROGRESS_EVENT, SyncProgress { done: total, total, current_title: "" });
 
     if report.unread > 0 {
@@ -676,13 +893,15 @@ pub async fn sync_recaps<R: Runtime>(app: &AppHandle<R>) -> Result<RecapSyncRepo
         warn!("[recap-sync] could not persist last sync date: {e}");
     }
     info!(
-        "[recap-sync] scanned {} new {} updated {} skipped {} kept {} not ready {} failed {} unread {}",
+        "[recap-sync] scanned {} new {} updated {} skipped {} kept {} not ready {} transcripts {} already here {} failed {} unread {}",
         report.scanned,
         report.new,
         report.updated,
         report.skipped,
         report.kept,
         report.not_ready,
+        report.transcripts,
+        report.covered,
         report.failed.len(),
         report.unread
     );
@@ -703,7 +922,7 @@ pub async fn get_teams_recap_sync_state_command<R: Runtime>(
     app: AppHandle<R>,
 ) -> Result<TeamsRecapSyncStateView, String> {
     let mut state = load_state(&app);
-    let last_listing = load_last_listing(&app).map(|last| last.view(&state.imported));
+    let last_listing = load_last_listing(&app).map(|last| last.view(&state));
     Ok(TeamsRecapSyncStateView {
         since_date: state.chosen_date().take(),
         last_sync_date: state.last_sync_date,
@@ -916,6 +1135,8 @@ mod tests {
         report.failed.push(RecapSyncFailure { title: "T".into(), error: "boom".into() });
         assert!(!read_any_recap(&report));
         report.kept = 20;
+        report.transcripts = 6;
+        report.covered = 2;
         assert!(!read_any_recap(&report), "recaps kept unopened say nothing about the reads");
         assert!(!read_any_recap(&RecapSyncReport::default()));
         for read in [
@@ -959,16 +1180,71 @@ mod tests {
         report.tally("F", Outcome::Failed("boom".into()));
         report.tally("G", Outcome::NotOpened("not open".into()));
         report.tally("H", Outcome::Kept);
+        report.tally("I", Outcome::Transcript { possible_duplicate: true });
+        report.tally("J", Outcome::Covered);
+        assert_eq!((report.transcripts, report.covered), (1, 1));
         assert_eq!((report.new, report.updated, report.skipped, report.kept, report.not_ready), (2, 1, 1, 1, 1));
-        assert_eq!(report.possible_duplicates, vec!["B".to_string()]);
+        assert_eq!(report.possible_duplicates, vec!["B".to_string(), "I".to_string()]);
         assert_eq!(report.failed[0].title, "F");
         assert_eq!(report.failed[0].error, "boom");
         assert_eq!((report.failed[1].title.as_str(), report.failed[1].error.as_str()), ("G", "not open"));
     }
 
+    #[test]
+    fn a_missing_recap_is_replaced_only_when_it_is_overdue_and_not_held() {
+        let now = at("2026-11-07T10:00:00Z");
+        let link = recap_link("Sync-20261101_090000");
+        let listed = |start: Option<&str>| RecapCandidate {
+            recap_url: link.clone(),
+            title: "Sync".into(),
+            started_at: start.map(str::to_owned),
+        };
+        let mut known = TeamsRecapSyncState::default();
+        let old = listed(Some("2026-11-06T10:00:00Z"));
+        assert!(lacks_recap(&known, &old, &Outcome::NotReady, now), "24 h after");
+        assert!(lacks_recap(&known, &old, &Outcome::NotOpened("not open".into()), now));
+        let fresh = listed(Some("2026-11-06T10:30:00Z"));
+        assert!(!lacks_recap(&known, &fresh, &Outcome::NotReady, now), "Teams may still write it");
+        // Listed without a start, the file's stamp dates it.
+        assert!(lacks_recap(&known, &listed(None), &Outcome::NotReady, now));
+        assert!(!lacks_recap(&known, &listed(None), &Outcome::NotReady, at("2026-11-01T12:00:00Z")));
+        for other in [Outcome::Skipped, Outcome::Kept, Outcome::Offline("x".into()), Outcome::Failed("boom".into())] {
+            assert!(!lacks_recap(&known, &old, &other, now), "{other:?}");
+        }
+        // A recap read before and not shown now is not missing.
+        known.imported.insert(synced_key(&link), ImportedRecap::default());
+        assert!(!lacks_recap(&known, &old, &Outcome::NotReady, now));
+    }
+
+    #[test]
+    fn a_late_recap_is_looked_for_until_a_week_after_its_meeting() {
+        let start = Some("2026-11-01T10:00:00Z");
+        let checked = |when: Option<&str>| StandIn { meeting_id: "m".into(), checked_at: when.map(str::to_owned) };
+        assert!(!is_final_stand_in(Some(&checked(Some("2026-11-08T09:00:00+00:00"))), start));
+        assert!(is_final_stand_in(Some(&checked(Some("2026-11-08T10:00:00+00:00"))), start));
+        assert!(!is_final_stand_in(Some(&checked(None)), start), "Teams never showed that it has none");
+        assert!(!is_final_stand_in(Some(&checked(Some("2026-12-08T10:00:00+00:00"))), None));
+        assert!(!is_final_stand_in(None, start));
+    }
+
+    #[test]
+    fn a_transcript_that_could_not_be_read_says_why_there_is_no_recap_either() {
+        let error = anyhow!("SharePoint returned 403");
+        assert_eq!(
+            transcript_failure(&Outcome::NotReady, &error),
+            Outcome::Failed("Teams has no recap of this meeting. Its transcript was not imported either: SharePoint returned 403".into())
+        );
+        assert_eq!(
+            transcript_failure(&Outcome::NotOpened("Teams did not open this recap within 60 seconds.".into()), &error),
+            Outcome::Failed("Teams did not open this recap within 60 seconds. Its transcript was not imported either: SharePoint returned 403".into())
+        );
+    }
+
     /// Plays back each title's outcomes in turn and notes what it was asked.
     #[derive(Default)]
     struct Scripted {
+        /// Titles whose transcript should stand in for a missing recap.
+        overdue: Vec<&'static str>,
         outcomes: HashMap<&'static str, Vec<Outcome>>,
         reads: Vec<String>,
         settled: Vec<usize>,
@@ -982,6 +1258,11 @@ mod tests {
         async fn import(&mut self, candidate: &RecapCandidate) -> Outcome {
             self.reads.push(candidate.title.clone());
             self.outcomes.get_mut(candidate.title.as_str()).expect("scripted title").remove(0)
+        }
+
+        fn wants_transcript(&self, candidate: &RecapCandidate, missed: &Outcome) -> bool {
+            self.overdue.contains(&candidate.title.as_str())
+                && matches!(missed, Outcome::NotReady | Outcome::NotOpened(_))
         }
     }
 
@@ -1014,6 +1295,40 @@ mod tests {
         assert_eq!(report.failed[0].title, "C");
         assert_eq!(report.failed[0].error, "Teams did not open this recap within 60 seconds.");
         assert_eq!(report.unread, 0);
+    }
+
+    #[tokio::test]
+    async fn meetings_without_a_recap_are_left_for_their_transcript_and_not_reported_yet() {
+        let not_open = || Outcome::NotOpened("not open".into());
+        let script = || Scripted {
+            overdue: vec!["A", "B", "D"],
+            outcomes: HashMap::from([
+                ("A", vec![not_open(), not_open()]),
+                ("B", vec![Outcome::NotReady]),
+                ("C", vec![Outcome::NotReady]),
+                ("D", vec![not_open(), new()]),
+            ]),
+            ..Default::default()
+        };
+        let mut importer = script();
+        let mut report = RecapSyncReport::default();
+        let candidates = ["A", "B", "C", "D"].map(candidate);
+        let left = import_all(&candidates, &mut importer, &mut report).await;
+        let left: Vec<_> = left.into_iter().map(|(candidate, missed)| (candidate.title.as_str(), missed)).collect();
+        // A recap that did not open gets its second read first.
+        assert_eq!(left, [("B", Outcome::NotReady), ("A", not_open())]);
+        assert_eq!((report.new, report.not_ready, report.failed.len(), report.unread), (1, 1, 0, 0));
+
+        // Without a connection the ones already read do not count as unread.
+        let mut importer = script();
+        for title in ["C", "D"] {
+            importer.outcomes.insert(title, vec![offline()]);
+        }
+        importer.outcomes.insert("A", vec![offline()]);
+        let mut report = RecapSyncReport::default();
+        let candidates = ["B", "A", "C", "D"].map(candidate);
+        let left = import_all(&candidates, &mut importer, &mut report).await;
+        assert_eq!((left.len(), report.unread), (1, 3));
     }
 
     /// Imports the titles in order with their scripted outcomes. Returns the
@@ -1107,17 +1422,22 @@ mod tests {
         let mut listing = listing_of(&links);
         listing.rows_without_link = 2;
         let last = LastListing::from_listing(at("2026-11-06T18:40:20Z"), at("2026-10-29T01:16:21Z"), &listing);
-        let mut imported = HashMap::new();
-        imported.insert(synced_key(&links[0]), ImportedRecap::default());
-        let view = last.view(&imported);
+        let mut state = TeamsRecapSyncState::default();
+        state.imported.insert(synced_key(&links[0]), ImportedRecap::default());
+        let view = last.view(&state);
         assert_eq!((view.listed, view.synced, view.pending, view.not_ready), (3, 1, 2, 2));
         assert_eq!((view.read_at.as_str(), view.window_start.as_str()), ("2026-11-06T18:40:20+00:00", "2026-10-29T01:16:21+00:00"));
         assert_eq!((view.error, view.ended_early_at), (None, None));
 
         // A sync after the check moves its recaps from pending to synced.
-        imported.insert(synced_key(&links[2]), ImportedRecap::default());
-        let view = last.view(&imported);
+        state.imported.insert(synced_key(&links[2]), ImportedRecap::default());
+        let view = last.view(&state);
         assert_eq!((view.synced, view.pending), (2, 1));
+
+        // So does one whose meeting is here without a recap.
+        state.without_recap.insert(synced_key(&links[1]), StandIn::default());
+        let view = last.view(&state);
+        assert_eq!((view.synced, view.pending), (3, 0));
     }
 
     #[test]
@@ -1125,9 +1445,9 @@ mod tests {
         let link = "https://example.com/l/meetingrecap?threadId=1".to_string();
         let last = LastListing::from_listing(at("2026-11-06T18:40:20Z"), at("2026-10-29T00:00:00Z"), &listing_of(&[link.clone()]));
         assert!(last.keys.is_empty());
-        let mut imported = HashMap::new();
-        imported.insert(crate::audio::teams_recap::meeting_identity_key(&link), ImportedRecap::default());
-        let view = last.view(&imported);
+        let mut state = TeamsRecapSyncState::default();
+        state.imported.insert(crate::audio::teams_recap::meeting_identity_key(&link), ImportedRecap::default());
+        let view = last.view(&state);
         assert_eq!((view.listed, view.synced, view.pending), (1, 0, 1));
     }
 
@@ -1155,7 +1475,7 @@ mod tests {
         let mut listing = listing_of(&[]);
         listing.error = Some("Teams did not show the Meeting Recaps list.".into());
         let view = LastListing::from_listing(at("2026-11-06T17:04:15Z"), at("2026-10-29T01:16:21Z"), &listing)
-            .view(&HashMap::new());
+            .view(&TeamsRecapSyncState::default());
         assert_eq!(view.error.as_deref(), Some("Teams did not show the Meeting Recaps list."));
         assert_eq!((view.listed, view.synced, view.pending), (0, 0, 0));
     }
@@ -1201,5 +1521,6 @@ mod tests {
         .unwrap();
         assert_eq!(older.last_sync_date.as_deref(), Some("2026-11-07T19:00:00+00:00"));
         assert_eq!(older.imported["k"].read_at, None);
+        assert!(older.without_recap.is_empty());
     }
 }

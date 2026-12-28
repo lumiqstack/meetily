@@ -2169,6 +2169,70 @@ async fn run_transcript_import<R: Runtime>(
         }
     };
 
+    let _ = std::fs::remove_dir_all(&work_dir);
+    if cancel.is_cancelled() {
+        return Err(anyhow!("Import cancelled"));
+    }
+
+    emit_progress(app, import_id, "saving", 85, "Creating meeting…");
+    let saved = save_teams_transcript(
+        app,
+        TeamsTranscript {
+            title,
+            url,
+            created_at: resolve_meeting_date(title, None, meeting_date),
+            cues: &cues,
+            raw: &content,
+            file_name: "transcript.vtt",
+        },
+        Some(import_id),
+    )
+    .await?;
+
+    emit_progress(app, import_id, "complete", 100, "Transcript imported");
+    let _ = app.emit(
+        "import-complete",
+        serde_json::json!({
+            "import_id": import_id,
+            "meeting_id": saved.meeting_id,
+            "title": title,
+            "segments_count": saved.segments_count,
+            "duration_seconds": saved.duration_seconds,
+        }),
+    );
+    // Imported transcripts are immediately ready to summarize.
+    crate::pipeline::wake();
+
+    Ok(())
+}
+
+/// A transcript Teams made of a meeting, ready to become a meeting here.
+pub(crate) struct TeamsTranscript<'a> {
+    pub title: &'a str,
+    /// The meeting's file or its player page.
+    pub url: &'a str,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub cues: &'a [super::vtt::TranscriptCue],
+    /// The transcript as Teams wrote it, kept in the meeting's folder under
+    /// `file_name`.
+    pub raw: &'a str,
+    pub file_name: &'a str,
+}
+
+pub(crate) struct SavedTranscript {
+    pub meeting_id: String,
+    segments_count: usize,
+    duration_seconds: f64,
+}
+
+/// Create a meeting from a Teams transcript. It has no summary yet, so the
+/// pipeline picks it up once woken. `import_id` is the journaled job, if any.
+pub(crate) async fn save_teams_transcript<R: Runtime>(
+    app: &AppHandle<R>,
+    transcript: TeamsTranscript<'_>,
+    import_id: Option<&str>,
+) -> Result<SavedTranscript> {
+    let TeamsTranscript { title, url, created_at, cues, raw, file_name } = transcript;
     let now = chrono::Utc::now().to_rfc3339();
     let segments: Vec<TranscriptSegment> = cues
         .iter()
@@ -2182,47 +2246,24 @@ async fn run_transcript_import<R: Runtime>(
             speaker: c.speaker.clone(),
         })
         .collect();
-
     if segments.is_empty() {
-        let _ = std::fs::remove_dir_all(&work_dir);
         return Err(anyhow!("The transcript contained no readable text."));
-    }
-    if cancel.is_cancelled() {
-        let _ = std::fs::remove_dir_all(&work_dir);
-        return Err(anyhow!("Import cancelled"));
     }
 
     // Resolve app state before creating the meeting folder so a missing state
     // can't leave an orphaned folder behind.
-    let app_state = match app.try_state::<AppState>() {
-        Some(s) => s,
-        None => {
-            let _ = std::fs::remove_dir_all(&work_dir);
-            return Err(anyhow!("App state not available"));
-        }
-    };
-
-    emit_progress(app, import_id, "saving", 85, "Creating meeting…");
-    let base_folder = get_default_recordings_folder();
-    let meeting_folder = match create_meeting_folder(&base_folder, title, false) {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&work_dir);
-            return Err(e.into());
-        }
-    };
+    let app_state = app
+        .try_state::<AppState>()
+        .ok_or_else(|| anyhow!("App state not available"))?;
+    let meeting_folder = create_meeting_folder(&get_default_recordings_folder(), title, false)?;
     // From here a folder exists on disk: record it in the journal so a crash
     // before the DB commit is reconciled (and the orphan removed) at startup.
-    super::job_persistence::try_set_job_folder(
-        app,
-        import_id,
-        &meeting_folder.to_string_lossy(),
-    )
-    .await;
-    // Keep the raw VTT alongside the meeting for reference.
-    let _ = std::fs::copy(&vtt_path, meeting_folder.join("transcript.vtt"));
+    if let Some(import_id) = import_id {
+        super::job_persistence::try_set_job_folder(app, import_id, &meeting_folder.to_string_lossy()).await;
+    }
+    // Keep the raw transcript alongside the meeting for reference.
+    let _ = std::fs::write(meeting_folder.join(file_name), raw);
 
-    let created_at = resolve_meeting_date(title, None, meeting_date);
     let duration_seconds = cues.last().map(|c| c.end_s).unwrap_or(0.0);
     let meeting_source = crate::database::repositories::meeting_sources::MeetingSource::for_import(
         "teams-transcript",
@@ -2246,8 +2287,7 @@ async fn run_transcript_import<R: Runtime>(
             // The meeting never reached the DB: remove the folder we just
             // created (mirrors the audio pipeline's failure cleanup).
             let _ = std::fs::remove_dir_all(&meeting_folder);
-            let _ = std::fs::remove_dir_all(&work_dir);
-            return Err(e.into());
+            return Err(e);
         }
     };
 
@@ -2259,30 +2299,14 @@ async fn run_transcript_import<R: Runtime>(
         &meeting_id,
         title,
         duration_seconds,
-        "transcript.vtt",
+        file_name,
         "transcript-import",
         &created_at.to_rfc3339(),
     ) {
         warn!("Failed to write metadata.json: {}", e);
     }
 
-    let _ = std::fs::remove_dir_all(&work_dir);
-
-    emit_progress(app, import_id, "complete", 100, "Transcript imported");
-    let _ = app.emit(
-        "import-complete",
-        serde_json::json!({
-            "import_id": import_id,
-            "meeting_id": meeting_id,
-            "title": title,
-            "segments_count": segments.len(),
-            "duration_seconds": duration_seconds,
-        }),
-    );
-    // Imported transcripts are immediately ready to summarize.
-    crate::pipeline::wake();
-
-    Ok(())
+    Ok(SavedTranscript { meeting_id, segments_count: segments.len(), duration_seconds })
 }
 
 /// Check if import is in progress

@@ -113,7 +113,7 @@ fn parse_timing(line: &str) -> Option<(f64, f64)> {
 }
 
 /// Parse `HH:MM:SS.mmm` or `MM:SS.mmm` into seconds.
-fn parse_timestamp(ts: &str) -> Option<f64> {
+pub(crate) fn parse_timestamp(ts: &str) -> Option<f64> {
     let ts = ts.trim();
     let (hms, millis) = match ts.split_once('.') {
         Some((a, b)) => (a, b),

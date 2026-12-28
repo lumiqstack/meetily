@@ -488,7 +488,7 @@ fn redirect_summary(url: &url::Url) -> String {
 }
 
 /// Outcome of asking one candidate URL for the file bytes.
-enum FetchOutcome {
+pub(super) enum FetchOutcome {
     /// Headers say this is the file; the body is ready to stream.
     Bytes(reqwest::Response),
     /// This URL form did not work, but another might. Carries a log reason.
@@ -506,7 +506,7 @@ enum FetchOutcome {
 const MAX_DOWNLOAD_HOPS: usize = 3;
 
 /// Ask one candidate URL for the file bytes, following benign redirects.
-async fn fetch_media_bytes(
+pub(super) async fn fetch_media_bytes(
     client: &reqwest::Client,
     candidate: &url::Url,
     cookie_header: &str,
@@ -945,7 +945,7 @@ pub(crate) fn build_cookie_header(cookies: &[Cookie<'static>]) -> String {
 /// to login.microsoftonline.com shows up as a diagnosable 3xx instead of a
 /// confusing error deep in the redirect chain (reqwest also strips the Cookie
 /// header on cross-host redirects, which would guarantee failure anyway).
-fn sp_client() -> Result<reqwest::Client> {
+pub(super) fn sp_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Meetily")
@@ -954,7 +954,7 @@ fn sp_client() -> Result<reqwest::Client> {
 }
 
 /// Authenticated JSON GET against SharePoint REST.
-async fn sp_get_json(
+pub(super) async fn sp_get_json(
     client: &reqwest::Client,
     url: &str,
     cookie_header: &str,

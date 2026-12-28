@@ -69,6 +69,7 @@ mod webview_profile;
 pub mod teams_recap;
 pub mod sharepoint_live_match;
 pub mod sharepoint_sync;
+pub(crate) mod sharepoint_transcript;
 pub mod teams_recap_list;
 pub mod teams_recap_live_match;
 pub mod teams_recap_sync;
