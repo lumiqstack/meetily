@@ -4,7 +4,7 @@
 use crate::audio::sharepoint::{is_auth_required_error, AuthMode};
 use crate::audio::sharepoint_live_match::{attach_recording, find_recording_target, RecordingTarget};
 use crate::audio::sharepoint_sync::{
-    load_sync_state_public, mark_imported_public, meeting_title_for, scan_recordings,
+    claim_recording, is_marked_imported, load_sync_state_public, mark_imported_public, meeting_title_for, scan_recordings,
     set_last_sync_date, SharePointRecording, SharePointScanItem,
 };
 use crate::pipeline::settings::{self, PipelineRunState, PipelineSettings};
@@ -166,6 +166,14 @@ pub async fn run_scan_stage(
         |recording| {
             let transcript_config = &transcript_config;
             async move {
+                // The recap sync may be making this meeting from its transcript,
+                // or have done so since the scan listed the recording.
+                let Some(_claim) = claim_recording(&recording.file_url) else {
+                    return Err(anyhow::anyhow!("the recap sync is importing this meeting"));
+                };
+                if is_marked_imported(app, &recording.file_url) {
+                    return Ok(());
+                }
                 crate::audio::import::import_from_url_internal(
                     app.clone(),
                     recording.file_url.clone(),

@@ -74,6 +74,10 @@ pub struct TeamsRecapSyncState {
     /// syncs missed. A completed sync clears it.
     #[serde(default)]
     pub look_back_to: Option<String>,
+    /// RFC 3339 start of the oldest meeting whose transcript the last complete
+    /// sync could not read, so the next one lists it again.
+    #[serde(default)]
+    pub retry_from: Option<String>,
     /// Identity key -> what was written for it.
     #[serde(default)]
     pub imported: HashMap<String, ImportedRecap>,
@@ -372,7 +376,10 @@ fn scan_window_start(state: &TeamsRecapSyncState, now: DateTime<Utc>) -> DateTim
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
     {
         let overlap = last.with_timezone(&Utc) - Duration::days(OVERLAP_DAYS);
-        return midnight(&state.look_back_to).map_or(overlap, |date| date.min(overlap));
+        // A transcript that stays out of reach is not asked for forever.
+        let retry = crate::summary::commands::listed_instant(state.retry_from.as_deref())
+            .filter(|start| now - *start <= Duration::days(DEFAULT_BACKFILL_DAYS));
+        return [midnight(&state.look_back_to), retry].into_iter().flatten().fold(overlap, DateTime::min);
     }
     midnight(&state.since_date).unwrap_or(now - Duration::days(DEFAULT_BACKFILL_DAYS))
 }
@@ -387,8 +394,10 @@ impl TeamsRecapSyncState {
         }
     }
 
-    /// A sync that started at `started_at` read its whole window.
-    fn complete(&mut self, started_at: DateTime<Utc>) {
+    /// A sync that started at `started_at` read its whole window, except for
+    /// transcripts of meetings from `retry_from` on.
+    fn complete(&mut self, started_at: DateTime<Utc>, retry_from: Option<DateTime<Utc>>) {
+        self.retry_from = retry_from.map(|start| start.to_rfc3339());
         self.last_sync_date = Some(started_at.to_rfc3339());
         self.look_back_to = None;
     }
@@ -416,9 +425,9 @@ fn keeps_unopened(held: Option<&ImportedRecap>, listed_start: Option<&str>, need
 }
 
 /// Whether enough time has passed since a meeting to take a missing recap for
-/// one that is not coming. Without a known start there is nothing to wait for.
+/// one that is not coming. A meeting without a known start may just have ended.
 fn recap_is_overdue(start: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
-    start.map_or(true, |start| now - start >= Duration::hours(FINAL_AFTER_HOURS))
+    start.is_some_and(|start| now - start >= Duration::hours(FINAL_AFTER_HOURS))
 }
 
 /// Whether a sync looked for the recap this meeting stands in for long enough
@@ -479,6 +488,14 @@ async fn import_candidate<R: Runtime>(
     let seen_before = known.imported.get(&key);
     if seen_before.is_none() && is_final_stand_in(known.without_recap.get(&key), listed_start) {
         return Outcome::Covered;
+    }
+    if let Some(stand_in) = known.without_recap.get(&key).filter(|_| seen_before.is_none()) {
+        // Deleted since: a late recap must not bring the meeting back.
+        match crate::database::repositories::meeting::MeetingsRepository::get_meeting_metadata(pool, &stand_in.meeting_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Outcome::Covered,
+            Err(e) => return Outcome::Failed(format!("Failed to load meeting {}: {e}", stand_in.meeting_id)),
+        }
     }
     // A recap the sync holds is written again, unchanged, when its meeting is
     // not dated by the recap's row, so the meeting and its note move to when it
@@ -613,7 +630,7 @@ fn offline_in_a_row(before: usize, outcome: &Outcome) -> usize {
     match outcome {
         Outcome::Offline(_) => before + 1,
         // Not opened, so it says nothing about the connection.
-        Outcome::Kept => before,
+        Outcome::Kept | Outcome::Covered => before,
         _ => 0,
     }
 }
@@ -710,12 +727,25 @@ async fn import_without_recap<R: Runtime>(
         return Outcome::Covered;
     }
 
+    let Some(_claim) = crate::audio::sharepoint_sync::claim_recording(link.as_str()) else {
+        info!("[recap-sync] no recap, and a SharePoint scan is importing the recording");
+        return missed;
+    };
+    let file = MeetingFile::from_recap_link(&link);
     let recording = teams_recap::recording_metadata(&link);
     let recorded_at = recording.as_ref().map(|metadata| metadata.recorded_at.as_str());
     let listed_start = candidate.started_at.as_deref();
     let possible_duplicate =
         match find_meeting_without_recap(pool, &candidate.title, link.as_str(), recorded_at, listed_start).await {
             Ok(MeetingWithoutRecap::Held(meeting_id)) => {
+                // With its transcript here, the recording need not be imported.
+                let transcribed = crate::database::repositories::meeting::MeetingsRepository::
+                    get_meeting_transcripts_paginated(pool, &meeting_id, 1, 0)
+                    .await
+                    .is_ok_and(|(_, total)| total > 0);
+                if let Some(file) = file.filter(|_| transcribed) {
+                    crate::audio::sharepoint_sync::mark_imported_public(app, file.url.as_str());
+                }
                 hold(meeting_id);
                 return Outcome::Covered;
             }
@@ -723,7 +753,7 @@ async fn import_without_recap<R: Runtime>(
             Err(e) => return Outcome::Failed(e),
         };
 
-    let Some(file) = MeetingFile::from_recap_link(&link) else {
+    let Some(file) = file else {
         info!("[recap-sync] no recap, and the link does not say where the transcript is");
         return missed;
     };
@@ -870,6 +900,7 @@ pub async fn sync_recaps<R: Runtime>(app: &AppHandle<R>) -> Result<RecapSyncRepo
     drop(reader);
     let mut transcripts = TranscriptFetcher::new(app);
     let settled = total - without_recap.len();
+    let mut retry_from: Option<DateTime<Utc>> = None;
     for (index, (candidate, missed)) in without_recap.into_iter().enumerate() {
         let outcome = if report.unread > 0 {
             missed
@@ -881,6 +912,10 @@ pub async fn sync_recaps<R: Runtime>(app: &AppHandle<R>) -> Result<RecapSyncRepo
             import_without_recap(app, pool, &state, candidate, missed, &mut transcripts).await
         };
         info!("[recap-sync] without a recap {}: {}", index + 1, outcome.label());
+        if matches!(outcome, Outcome::Failed(_)) {
+            let start = crate::summary::commands::listed_instant(candidate.started_at.as_deref());
+            retry_from = [retry_from, start].into_iter().flatten().min();
+        }
         report.tally(&candidate.title, outcome);
     }
     let _ = app.emit(PROGRESS_EVENT, SyncProgress { done: total, total, current_title: "" });
@@ -889,7 +924,7 @@ pub async fn sync_recaps<R: Runtime>(app: &AppHandle<R>) -> Result<RecapSyncRepo
         info!("[recap-sync] no connection to Teams, so the sync ends and the scan window stays where it was");
     } else if !read_any_recap(&report) {
         info!("[recap-sync] no recap was read, so the scan window stays where it was");
-    } else if let Err(e) = update_state(app, |state| state.complete(started_at)) {
+    } else if let Err(e) = update_state(app, |state| state.complete(started_at, retry_from)) {
         warn!("[recap-sync] could not persist last sync date: {e}");
     }
     info!(
@@ -1048,8 +1083,25 @@ mod tests {
         assert_eq!(scan_window_start(&state, now), at("2026-12-17T21:26:04Z"));
 
         *state.chosen_date() = Some("2026-12-01".into());
-        state.complete(now);
+        state.complete(now, None);
         assert_eq!(scan_window_start(&state, now), at("2026-12-19T10:00:00Z"));
+    }
+
+    #[test]
+    fn a_meeting_whose_transcript_failed_is_listed_again_for_30_days() {
+        let mut state = TeamsRecapSyncState::default();
+        state.complete(at("2026-12-26T10:00:00Z"), Some(at("2026-12-02T15:00:00Z")));
+        assert_eq!(scan_window_start(&state, at("2026-12-27T10:00:00Z")), at("2026-12-02T15:00:00Z"));
+        assert_eq!(*state.chosen_date(), None, "it is not a date the user chose");
+        assert_eq!(scan_window_start(&state, at("2027-01-02T10:00:00Z")), at("2026-12-19T10:00:00Z"));
+        state.complete(at("2026-12-27T10:00:00Z"), None);
+        assert_eq!(scan_window_start(&state, at("2026-12-27T11:00:00Z")), at("2026-12-20T10:00:00Z"));
+    }
+
+    #[test]
+    fn a_meeting_that_needed_no_read_does_not_hide_a_lost_connection() {
+        assert_eq!(offline_in_a_row(2, &Outcome::Covered), 2);
+        assert_eq!(offline_in_a_row(2, &Outcome::NotReady), 0);
     }
 
     #[test]
@@ -1208,6 +1260,8 @@ mod tests {
         // Listed without a start, the file's stamp dates it.
         assert!(lacks_recap(&known, &listed(None), &Outcome::NotReady, now));
         assert!(!lacks_recap(&known, &listed(None), &Outcome::NotReady, at("2026-11-01T12:00:00Z")));
+        let undated = candidate("Undated");
+        assert!(!lacks_recap(&known, &undated, &Outcome::NotReady, now), "it may just have ended");
         for other in [Outcome::Skipped, Outcome::Kept, Outcome::Offline("x".into()), Outcome::Failed("boom".into())] {
             assert!(!lacks_recap(&known, &old, &other, now), "{other:?}");
         }

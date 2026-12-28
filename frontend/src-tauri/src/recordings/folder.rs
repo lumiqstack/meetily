@@ -125,6 +125,7 @@ const APP_FILES: &[&str] = &[
     "metadata.json",
     "transcripts.json",
     "transcript.vtt",
+    crate::audio::sharepoint_transcript::JSON_FILE_NAME,
     ".metadata.json.tmp",
     ".transcripts.json.tmp",
     crate::audio::tail_trim::TRIM_TEMP_NAME,

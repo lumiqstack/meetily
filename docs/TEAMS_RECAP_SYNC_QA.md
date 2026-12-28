@@ -67,9 +67,9 @@ Use this checklist on Windows, signed in to Teams in Meetily's recap window (the
 - A recap Teams does not open, also on its second read, is replaced the same way.
 - A meeting less than a day old still counts as not ready, and nothing is imported for it.
 - A meeting without a recap that Meetily recorded live or imported from SharePoint gets no second meeting. It counts as unchanged.
-- Sync again: it counts as unchanged, and `Check recap list` counts it as already synced. Delete the meeting and sync: it does not come back.
+- Sync again: it counts as unchanged, and `Check recap list` counts it as already synced. Delete the meeting and sync: it does not come back, also when Teams writes its recap later.
 - When Teams writes the recap later, the next sync attaches it to the same meeting: one note, transcript kept, recap as the summary. A sync stops looking for it once it has looked a week after the meeting.
-- A meeting with neither recap nor transcript stays not ready. One whose transcript you may not open counts as failed, with both reasons.
+- A meeting with neither recap nor transcript stays not ready. One whose transcript you may not open counts as failed, with both reasons, and later syncs try it again until 30 days after the meeting.
 - After the sync, a SharePoint scan does not import the recording of a meeting made from its transcript.
 - SharePoint may ask you to sign in, in its own window, after the Teams window has closed.
 

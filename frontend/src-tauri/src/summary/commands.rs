@@ -411,7 +411,8 @@ pub(crate) enum MeetingWithoutRecap {
 }
 
 /// The same rules a recap attaches by, so one that appears later finds the
-/// meeting this names.
+/// meeting this names. As with a recap, a live recording is tied to the file,
+/// so that a SharePoint scan does not import it.
 pub(crate) async fn find_meeting_without_recap(
     pool: &sqlx::SqlitePool,
     title: &str,
@@ -421,7 +422,13 @@ pub(crate) async fn find_meeting_without_recap(
 ) -> Result<MeetingWithoutRecap, String> {
     let facts = RecapFacts::from_link(source_url, title, recorded_at, listed_start);
     Ok(match find_recap_target(pool, source_url, &facts).await? {
-        RecapTarget::Known(meeting) | RecapTarget::Live(meeting) => MeetingWithoutRecap::Held(meeting.id),
+        RecapTarget::Known(meeting) => MeetingWithoutRecap::Held(meeting.id),
+        RecapTarget::Live(meeting) => {
+            if link_kind(source_url) == LinkKind::RecapOfFile {
+                claim_live_meeting(pool, &meeting, source_url, recorded_at).await?;
+            }
+            MeetingWithoutRecap::Held(meeting.id)
+        }
         RecapTarget::New { overlapping } => MeetingWithoutRecap::New { possible_duplicate: !overlapping.is_empty() },
     })
 }
@@ -1375,6 +1382,19 @@ mod recap_target_tests {
         assert_eq!(find().await.unwrap(), MeetingWithoutRecap::Held("from-transcript".into()));
         let target = find_recap_target(&pool, &link, &recap_facts(&link)).await.unwrap();
         assert!(matches!(target, RecapTarget::Known(meeting) if meeting.id == "from-transcript"));
+    }
+
+    #[tokio::test]
+    async fn a_live_meeting_without_a_recap_is_tied_to_its_recording() {
+        let pool = test_pool().await;
+        let thread = "19:meeting_abc@thread.v2";
+        live_meeting(&pool, "live", "Other title", Some("https://teams.microsoft.com/l/meetup-join/19%3Ameeting_abc%40thread.v2/0")).await;
+        let link = recap_of_file(thread);
+        let start = recap_facts(&link).times[0].to_rfc3339();
+        let found = find_meeting_without_recap(&pool, "Standup", &link, None, Some(&start)).await.unwrap();
+        assert_eq!(found, MeetingWithoutRecap::Held("live".into()));
+        let held = MeetingSource::live_recording_keys(&pool).await.unwrap();
+        assert_eq!(held.get(&MeetingSource::live_key(file_of_recap())).map(String::as_str), Some("live"));
     }
 
     #[tokio::test]

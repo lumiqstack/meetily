@@ -104,7 +104,7 @@ pub fn merge_cues(cues: Vec<TranscriptCue>) -> Vec<TranscriptCue> {
 }
 
 /// Parse a timing line like `00:00:03.120 --> 00:00:06.740 position:50%`.
-fn parse_timing(line: &str) -> Option<(f64, f64)> {
+pub(crate) fn parse_timing(line: &str) -> Option<(f64, f64)> {
     let mut parts = line.split("-->");
     let start = parts.next()?.trim();
     // The end may be followed by cue settings; take the first whitespace token.

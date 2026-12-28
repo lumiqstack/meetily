@@ -273,9 +273,46 @@ pub(crate) fn parse_search_results(json: &serde_json::Value) -> Vec<SharePointRe
 
 /// Canonical comparison key for a SharePoint file URL: percent-decoded and
 /// lowercased, so the OneDrive listing (raw spaces) and Search REST (encoded
-/// spaces) forms of the same file collide during dedupe.
+/// spaces) forms of the same file collide during dedupe. A media file's query
+/// says how to open it, not which file it is, so it is dropped.
 pub(crate) fn file_url_key(file_url: &str) -> String {
-    percent_decode_component(file_url).to_lowercase()
+    let file = match file_url.split_once('?') {
+        Some((path, _)) if has_media_extension(path) => path,
+        _ => file_url,
+    };
+    percent_decode_component(file).to_lowercase()
+}
+
+/// Recordings being imported right now, by identity key.
+static CLAIMED_RECORDINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps a scan and a recap sync from importing the same recording at once:
+/// each takes the claim before it checks whether the meeting is there, and
+/// holds it until its own meeting is saved.
+pub(crate) struct RecordingClaim(String);
+
+/// `None` while the other one holds the recording.
+pub(crate) fn claim_recording(link: &str) -> Option<RecordingClaim> {
+    let key = super::teams_recap::meeting_identity_key(link);
+    let mut claimed = CLAIMED_RECORDINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if claimed.contains(&key) {
+        return None;
+    }
+    claimed.push(key.clone());
+    Some(RecordingClaim(key))
+}
+
+impl Drop for RecordingClaim {
+    fn drop(&mut self) {
+        let mut claimed = CLAIMED_RECORDINGS.lock().unwrap_or_else(|e| e.into_inner());
+        claimed.retain(|key| *key != self.0);
+    }
+}
+
+/// Whether the ledger lists this file.
+pub(crate) fn is_marked_imported<R: Runtime>(app: &AppHandle<R>, file_url: &str) -> bool {
+    let key = file_url_key(file_url);
+    load_sync_state(app).imported.keys().any(|url| file_url_key(url) == key)
 }
 
 /// The meeting title a file would get when imported (mirrors the frontend's
@@ -598,7 +635,8 @@ pub(super) async fn fetch_media_bytes(
                 ))
             }
             RedirectVerdict::Follow => {
-                send_cookies = next.host_str() == current.host_str();
+                // Never again once the chain has left the first host.
+                send_cookies = send_cookies && next.host_str() == current.host_str();
                 current = next;
             }
         }
@@ -2097,6 +2135,23 @@ mod tests {
             file_url_key("https://h/a.mp4"),
             file_url_key("https://h/b.mp4")
         );
+        assert_eq!(file_url_key("https://h/a.mp4?web=1"), file_url_key("https://h/a.mp4"));
+        // Here the query names the file.
+        assert_ne!(
+            file_url_key("https://h/Forms/DispForm.aspx?ID=1"),
+            file_url_key("https://h/Forms/DispForm.aspx?ID=2")
+        );
+    }
+
+    #[test]
+    fn a_recording_is_claimed_by_one_import_at_a_time() {
+        let file = "https://h/claims/a%20b.mp4";
+        let recap = "https://teams.microsoft.com/l/meetingrecap?fileUrl=https%3A%2F%2Fh%2Fclaims%2Fa%2520b.mp4%3Fweb%3D1";
+        let claim = claim_recording(file).unwrap();
+        assert!(claim_recording(recap).is_none());
+        assert!(claim_recording("https://h/claims/c.mp4").is_some());
+        drop(claim);
+        assert!(claim_recording(recap).is_some());
     }
 
     #[test]

@@ -16,7 +16,10 @@ use url::Url;
 use super::sharepoint_sync::{
     build_cookie_header, fetch_media_bytes, player_page_url, site_collection_url, sp_client, sp_get_json, FetchOutcome,
 };
-use super::vtt::{merge_cues, parse_timestamp, parse_vtt, TranscriptCue};
+use super::vtt::{merge_cues, parse_timestamp, parse_timing, parse_vtt, TranscriptCue};
+
+/// What a transcript that came as JSON is kept as.
+pub(crate) const JSON_FILE_NAME: &str = "teams-transcript.json";
 
 /// How long SharePoint may take over one answer.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
@@ -174,10 +177,11 @@ async fn find_track(client: &reqwest::Client, file: &MeetingFile, cookies: &str)
             }
         }
     }
-    match first_error {
-        Some(error) if !answered => Err(error.context("SharePoint did not list the transcripts")),
-        _ => Ok(None),
+    if answered {
+        return Ok(None);
     }
+    let error = first_error.unwrap_or_else(|| anyhow!("its answer has an unknown format"));
+    Err(error.context("SharePoint did not list the transcripts"))
 }
 
 /// Download a transcript. The link SharePoint gives for it comes first, then
@@ -243,8 +247,13 @@ struct JsonEntry {
 fn parse_transcript(raw: String) -> Result<FetchedTranscript> {
     let content = raw.trim_start_matches('\u{feff}').trim_start();
     let (cues, file_name) = if content.starts_with('{') {
-        (parse_json(content)?, "teams-transcript.json")
+        (parse_json(content)?, JSON_FILE_NAME)
     } else {
+        // The parser skips a cue whose time it cannot read, for files people
+        // import by hand. Nobody would notice the gap here.
+        if content.lines().any(|line| line.contains("-->") && parse_timing(line).is_none()) {
+            return Err(anyhow!("the transcript has a time in an unknown format"));
+        }
         (parse_vtt(content).map_err(|e| anyhow!(e))?, "transcript.vtt")
     };
     if cues.is_empty() {
@@ -343,6 +352,7 @@ mod tests {
             "WEBVTT",
             r#"{"error":{"code":"itemNotFound"}}"#,
             r#"{"entries":[]}"#,
+            "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\na\n\nsoon --> later\nb",
             r#"{"entries":[{"text":"a","startOffset":"00:00:01","endOffset":"00:00:02"},{"text":"b","startOffset":"soon","endOffset":"later"}]}"#,
         ] {
             assert!(parse_transcript(raw.into()).is_err(), "{raw}");
@@ -375,9 +385,11 @@ mod tests {
                     .find(|(route, ..)| path.starts_with(route))
                     .map(|(_, status, body)| (*status, body.replace("{base}", &own)))
                     .unwrap_or((404, "{}".into()));
+                // A redirect's body is where it leads.
+                let location = if status == 302 { format!("Location: {body}\r\n") } else { String::new() };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} X\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
             }
@@ -437,6 +449,10 @@ mod tests {
         let (base, _) = serve(vec![(ITEM, 200, r#"{"media":{"transcripts":[]}}"#.into())]);
         assert!(fetch_with(&file_on(&base), "").await.unwrap().is_none());
 
+        let (base, _) = serve(vec![("/", 200, r#"{"id":"I"}"#.into())]);
+        let error = fetch_with(&file_on(&base), "").await.unwrap_err();
+        assert!(format!("{error:#}").contains("unknown format"), "{error:#}");
+
         let (base, _) = serve(vec![("/", 403, "denied".into())]);
         let error = fetch_with(&file_on(&base), "").await.unwrap_err();
         assert!(format!("{error:#}").contains("403"), "{error:#}");
@@ -447,5 +463,17 @@ mod tests {
         ]);
         let error = fetch_with(&file_on(&base), "").await.unwrap_err();
         assert!(error.to_string().starts_with("SharePoint lists a transcript"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_chain_that_left_the_host_never_gets_the_session_back() {
+        let (elsewhere, seen) = serve(vec![("/first", 302, "/second".into()), ("/second", 200, JSON.into())]);
+        let (base, _) = serve(vec![
+            (ITEM, 200, r#"{"media":{"transcripts":[{"id":"t1","temporaryDownloadUrl":"{base}/content"}]}}"#.into()),
+            // Another host name for the same machine.
+            ("/content", 302, format!("{}/first", elsewhere.replace("127.0.0.1", "localhost"))),
+        ]);
+        assert!(fetch_with(&file_on(&base), "FedAuth=secret").await.unwrap().is_some());
+        assert_eq!(*seen.lock().unwrap(), [("/first".to_owned(), false), ("/second".to_owned(), false)]);
     }
 }
