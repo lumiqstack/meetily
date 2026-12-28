@@ -77,6 +77,31 @@ pub fn link_kind(link: &str) -> LinkKind {
     }
 }
 
+/// The drive and item ids of the file a recap link points at.
+fn recap_file_ids(url: &Url) -> Option<(String, String)> {
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(key, value)| key == name && !value.trim().is_empty())
+            .map(|(_, value)| value.trim().to_owned())
+    };
+    is_recap_url(url).then_some(())?;
+    Some((param("driveId")?, param("driveItemId")?))
+}
+
+/// The ids of the file behind a recap link that does not name the file itself.
+/// For a while after a meeting Teams lists its recap like this. The link gets
+/// `fileUrl` later, and another [`meeting_identity_key`] with it.
+pub(crate) fn unnamed_file_ids(link: &str) -> Option<(String, String)> {
+    let url = Url::parse(link.trim()).ok()?;
+    recap_file_url(&url).is_none().then(|| recap_file_ids(&url))?
+}
+
+/// The ids of the file a recap link names, when it has them.
+pub(crate) fn named_file_ids(link: &str) -> Option<(String, String)> {
+    let url = Url::parse(link.trim()).ok()?;
+    recap_file_url(&url).and_then(|_| recap_file_ids(&url))
+}
+
 /// [`meeting_identity_key`] with the part of a long recording removed. Teams
 /// cuts a recording at 4 hours into `…-Meeting Recording.mp4` and
 /// `…-Meeting Recording 2.mp4`, and a recap may name any part, so parts share
