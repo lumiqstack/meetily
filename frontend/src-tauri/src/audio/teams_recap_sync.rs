@@ -455,6 +455,16 @@ fn recap_is_overdue(start: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
     start.is_some_and(|start| now - start >= Duration::hours(FINAL_AFTER_HOURS))
 }
 
+/// Whether Teams may still name the file of a recap that it lists with the
+/// file's ids alone, as it does soon after a meeting. The name changes the
+/// recap's identity, so a recap read before then would be saved again.
+fn awaits_file_link(candidate: &RecapCandidate, now: DateTime<Utc>) -> bool {
+    let start = meeting_start(candidate);
+    start.is_some()
+        && !recap_is_overdue(start, now)
+        && crate::audio::teams_recap::unnamed_file_ids(&candidate.recap_url).is_some()
+}
+
 /// Whether a sync looked for the recap this meeting stands in for long enough
 /// after it took place. A meeting listed without a start is always looked for.
 fn is_final_stand_in(held: Option<&StandIn>, listed_start: Option<&str>) -> bool {
@@ -529,6 +539,9 @@ async fn import_candidate<R: Runtime>(
     }
     if known.leaves_out(&key) {
         return Outcome::NoAccess;
+    }
+    if seen_before.is_none() && awaits_file_link(candidate, Utc::now()) {
+        return Outcome::NotReady;
     }
     let stand_in = known.without_recap.get(&key).filter(|_| seen_before.is_none());
     if let Some(settled) = settled_by_deletion(pool, stand_in).await {
@@ -1377,6 +1390,23 @@ mod tests {
         // A state an older build stored has no such list.
         let old: TeamsRecapSyncState = serde_json::from_str("{}").unwrap();
         assert!(old.no_access.is_empty());
+    }
+
+    #[test]
+    fn a_recap_listed_by_its_files_ids_waits_a_day_for_the_files_name() {
+        let listed = |link: &str, start: Option<&str>| RecapCandidate {
+            recap_url: format!("https://teams.cloud.microsoft/l/meetingrecap?threadId=19%3Aa{link}"),
+            title: "Sync".into(),
+            started_at: start.map(str::to_owned),
+        };
+        let start = Some("2026-11-06T17:00:00Z");
+        let ids = "&driveId=d&driveItemId=i";
+        assert!(awaits_file_link(&listed(ids, start), at("2026-11-06T17:40:00Z")));
+        assert!(!awaits_file_link(&listed(ids, start), at("2026-11-07T17:00:00Z")), "read without it after a day");
+        assert!(!awaits_file_link(&listed(ids, None), at("2026-11-06T17:40:00Z")), "it could wait forever");
+        let named = format!("{ids}&fileUrl=https%3A%2F%2Fcontoso-my.sharepoint.com%2FSync.mp4");
+        assert!(!awaits_file_link(&listed(&named, start), at("2026-11-06T17:40:00Z")));
+        assert!(!awaits_file_link(&listed("&driveId=d", start), at("2026-11-06T17:40:00Z")), "no file to name");
     }
 
     #[test]

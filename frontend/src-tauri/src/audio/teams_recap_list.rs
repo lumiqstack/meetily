@@ -28,7 +28,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-use super::teams_recap::meeting_identity_key;
+use super::teams_recap::{meeting_identity_key, named_file_ids, unnamed_file_ids};
 use super::teams_recap_sync::RecapCandidate;
 
 pub const SCRIPT_OVERRIDE_ENV: &str = "MEETILY_RECAP_LIST_SCRIPT";
@@ -184,10 +184,12 @@ fn script_template_from(path: &std::path::Path) -> Result<String> {
 
 /// Turn the script's row snapshot into candidates: one per meeting identity,
 /// first row wins, rows without a link counted separately, capped at
-/// [`MAX_ROWS`] rows in all.
+/// [`MAX_ROWS`] rows in all. A row whose link has only its file's ids gives way
+/// to one that names the same file: on 2026-12-28 a meeting that had just ended
+/// was listed both ways, and the sync saved it twice.
 pub(crate) fn collect(rows: &[ListedRow]) -> (Vec<RecapCandidate>, usize) {
     let mut seen = HashSet::new();
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<RecapCandidate> = Vec::new();
     let mut without_link = 0;
     for row in rows.iter().take(MAX_ROWS) {
         let Some(url) = row.recap_url.as_deref().map(str::trim).filter(|url| !url.is_empty()) else {
@@ -204,6 +206,8 @@ pub(crate) fn collect(rows: &[ListedRow]) -> (Vec<RecapCandidate>, usize) {
             started_at: row.started_at.clone().filter(|value| !value.trim().is_empty()),
         });
     }
+    let named: HashSet<_> = candidates.iter().filter_map(|row| named_file_ids(&row.recap_url)).collect();
+    candidates.retain(|row| unnamed_file_ids(&row.recap_url).map_or(true, |ids| !named.contains(&ids)));
     (candidates, without_link)
 }
 
@@ -421,6 +425,21 @@ mod tests {
         assert_eq!((candidates.len(), without_link), (1, 0));
         assert_eq!(candidates[0].recap_url, transcript_row);
         assert_eq!(candidates[0].started_at.as_deref(), Some("2026-11-05T19:33:55.000Z"));
+    }
+
+    #[test]
+    fn a_row_with_only_its_files_ids_gives_way_to_the_row_that_names_the_file() {
+        let ids_only = "https://teams.cloud.microsoft/l/meetingrecap?driveId=d1&driveItemId=i1&callId=c";
+        let named = "https://teams.cloud.microsoft/l/meetingrecap?driveId=d1&driveItemId=i1&fileUrl=https%3A%2F%2Fcontoso-my.sharepoint.com%2FSync.mp4&callId=c";
+        let other = "https://teams.cloud.microsoft/l/meetingrecap?driveId=d1&driveItemId=i2&callId=c";
+        for rows in [[ids_only, named, other], [other, named, ids_only]] {
+            let rows: Vec<_> = rows.iter().map(|link| row(Some(link), "Sync", None)).collect();
+            let (candidates, without_link) = collect(&rows);
+            let links: Vec<_> = candidates.iter().map(|row| row.recap_url.as_str()).collect();
+            assert_eq!((links.len(), without_link), (2, 0));
+            assert!(links.contains(&named) && links.contains(&other), "{links:?}");
+        }
+        assert_eq!(collect(&[row(Some(ids_only), "Sync", None)]).0.len(), 1);
     }
 
     #[test]

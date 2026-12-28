@@ -41,6 +41,7 @@ Use this checklist on Windows, signed in to Teams in Meetily's recap window (the
 - Each new meeting appears in Meetily without a restart, with the recap as its summary and no transcript.
 - Two occurrences of a recurring meeting are two meetings and two notes, each with its own date.
 - A row with no recap link counts as not ready and creates nothing.
+- Sync within the hour after a meeting. Teams may list the meeting without naming its recording file yet, or twice, with and without it. One meeting and one note come of it: at once if a row names the file, else on a later sync, and it counts as not ready until then.
 - The last sync date updates, and `Start from` becomes an empty `Look back to`.
 - A sync that reads no recap at all (every row not ready or failed) leaves the last sync date and `Start from` as they were.
 
