@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { describeLastListing, describeSyncReport, type LastListingView } from '../../src/components/TeamsRecapSync';
 
 const base = {
-  scanned: 0, new: 0, updated: 0, skipped: 0, kept: 0, notReady: 0, transcripts: 0, covered: 0, failed: [], unread: 0, possibleDuplicates: [], meetingsFolder: 'V/Meetings',
+  scanned: 0, new: 0, updated: 0, skipped: 0, kept: 0, notReady: 0, transcripts: 0, covered: 0, noAccess: 0, failed: [], unread: 0, possibleDuplicates: [], meetingsFolder: 'V/Meetings',
 };
 
 describe('describeSyncReport', () => {
@@ -37,6 +37,12 @@ describe('describeSyncReport', () => {
     );
   });
 
+  test('counts the recaps without access apart from the failures', () => {
+    expect(describeSyncReport({ ...base, scanned: 42, kept: 36, transcripts: 2, noAccess: 4 })).toBe(
+      '42 scanned: 0 new, 0 updated, 36 unchanged, 2 from their transcripts, 4 you have no access to.'
+    );
+  });
+
   test('counts the recaps a lost connection left unread', () => {
     expect(describeSyncReport({ ...base, scanned: 55, new: 1, updated: 2, skipped: 1, kept: 26, notReady: 4, unread: 21 })).toBe(
       '55 scanned: 1 new, 2 updated, 27 unchanged, 4 not ready yet, 21 not read.'
@@ -57,7 +63,7 @@ describe('describeLastListing', () => {
   // Read at 12:40 PM in Mexico City; the window starts on Oct 28 there.
   const listing: LastListingView = {
     readAt: '2026-11-06T18:40:20+00:00', windowStart: '2026-10-29T01:16:21+00:00',
-    listed: 28, synced: 0, pending: 28, notReady: 0, error: null, endedEarlyAt: null,
+    listed: 28, synced: 0, noAccess: 0, pending: 28, notReady: 0, error: null, endedEarlyAt: null,
   };
   const options = { now: new Date('2026-11-06T19:05:00Z'), locale: 'en-US', timeZone: 'America/Mexico_City' };
   // ICU may put a narrow no-break space before AM/PM.
@@ -67,6 +73,12 @@ describe('describeLastListing', () => {
     expect(line(listing)).toBe('Checked at 12:40 PM: 28 recaps, 0 already synced, 28 pending.');
     expect(line({ ...listing, listed: 1, synced: 1, pending: 0, notReady: 2 })).toBe(
       'Checked at 12:40 PM: 1 recap, 1 already synced, 0 pending, 2 without a recap yet.'
+    );
+  });
+
+  test('counts the recaps without access apart from the pending ones', () => {
+    expect(line({ ...listing, listed: 42, synced: 38, noAccess: 4, pending: 0 })).toBe(
+      'Checked at 12:40 PM: 42 recaps, 38 already synced, 0 pending, 4 you have no access to.'
     );
   });
 

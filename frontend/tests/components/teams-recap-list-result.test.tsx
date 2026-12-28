@@ -41,7 +41,7 @@ const { TeamsRecapSync } = await import('../../src/components/TeamsRecapSync');
 
 const readNow = (listed: number, synced: number) => ({
   readAt: new Date().toISOString(), windowStart: '2026-10-29T01:16:21+00:00',
-  listed, synced, pending: listed - synced, notReady: 0, error: null, endedEarlyAt: null,
+  listed, synced, noAccess: 0, pending: listed - synced, notReady: 0, error: null, endedEarlyAt: null,
 });
 
 async function render(): Promise<ReactTestRenderer> {

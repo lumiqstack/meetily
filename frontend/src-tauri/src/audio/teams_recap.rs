@@ -127,6 +127,8 @@ pub enum MissedRecap {
     NoSummary,
     /// Teams did not open the recap in time.
     NotOpened { waited: std::time::Duration },
+    /// In the recap's place Teams said that the user has no access to it.
+    NoAccess,
     /// The recap's notes showed, but were not all read in time.
     Unfinished { waited: std::time::Duration },
     /// The recap's page did not load, which mostly means no connection.
@@ -144,6 +146,7 @@ impl std::fmt::Display for MissedRecap {
                 "Teams did not open this recap within {} seconds.",
                 waited.as_secs()
             ),
+            Self::NoAccess => f.write_str("Teams says you have no access to this recap."),
             Self::Unfinished { waited } => write!(
                 f,
                 "Teams showed this recap, but Meetily had not read all of it after {} seconds.",
@@ -179,6 +182,10 @@ mod reading {
     /// What the script gets between two new notes or steps. If Teams moves the
     /// page back to its top, it scrolls down again through what it has read.
     const STALLED_WAIT: Duration = Duration::from_secs(120);
+    /// How long a page must keep saying that the user has no access before the
+    /// read ends. On 2026-12-27 it said so within 7 s of Teams loading in all 8
+    /// reads of 4 recaps, kept saying it, and none opened.
+    const NO_ACCESS_WAIT: Duration = Duration::from_secs(10);
     /// How long a recap waits for a connection before the sync goes on to the
     /// next one. After a sleep the laptop had none for 4 minutes on 2026-12-23
     /// and for 3 on 2026-12-25.
@@ -215,8 +222,9 @@ mod reading {
         sweep: Option<Sweep>,
     }
 
+    const NO_ACCESS: &str = "no access";
     /// What a page without the recap may show.
-    const SIGNS: [&str; 6] = ["no access", "not available", "error", "other organization", "sign-in", "recap tab"];
+    const SIGNS: [&str; 6] = [NO_ACCESS, "not available", "error", "other organization", "sign-in", "recap tab"];
     /// What an open recap may miss.
     const STEPS: [&str; 4] =
         ["no AI summary tab", "opening the AI summary", "no notes in the AI summary", "expanding the notes"];
@@ -252,6 +260,10 @@ mod reading {
         pub(super) fn step(&self) -> Option<&'static str> {
             let said = self.step.as_deref()?;
             STEPS.into_iter().find(|step| *step == said)
+        }
+
+        fn denies_access(&self) -> bool {
+            self.signs.iter().any(|sign| sign == NO_ACCESS)
         }
 
         /// The browser shows its own error page: the link did not load.
@@ -310,6 +322,8 @@ mod reading {
         disconnected: bool,
         offline: Duration,
         reloaded_at: Duration,
+        /// Since when the page has said that the user has no access.
+        denied_after: Option<Duration>,
         opened_after: Option<Duration>,
         notes_after: Option<Duration>,
         /// When the script last got further through the notes.
@@ -330,6 +344,7 @@ mod reading {
                 disconnected: false,
                 offline: Duration::ZERO,
                 reloaded_at: Duration::ZERO,
+                denied_after: None,
                 opened_after: None,
                 notes_after: None,
                 progress_after: Duration::ZERO,
@@ -372,11 +387,17 @@ mod reading {
                 }
             }
             self.used += since_last;
-            if self.used < self.limit() {
+            if self.used < self.limit() && !self.has_no_access() {
                 Turn::Poll
             } else {
                 Turn::TimeUp
             }
+        }
+
+        /// Whether the page has said for long enough that the user has no access.
+        /// Someone who asked for the recap may still change account.
+        pub(super) fn has_no_access(&self) -> bool {
+            !self.attended && self.denied_after.is_some_and(|since| self.used - since >= NO_ACCESS_WAIT)
         }
 
         fn limit(&self) -> Duration {
@@ -400,6 +421,8 @@ mod reading {
             if notes_show || status == "recap_open" {
                 self.opened_after.get_or_insert(self.used);
             }
+            self.denied_after = (status == "waiting" && self.opened_after.is_none() && seen.denies_access())
+                .then(|| self.denied_after.unwrap_or(self.used));
             self.step = seen.step().or(self.step);
             self.sweep = seen.sweep.or(self.sweep);
             self.disconnected = status == "waiting" && seen.is_error_page();
@@ -426,6 +449,7 @@ mod reading {
             match (self.notes_after, self.opened_after) {
                 (Some(notes), _) => MissedRecap::Unfinished { waited: self.used - notes },
                 (None, Some(_)) => MissedRecap::NoSummary,
+                (None, None) if self.has_no_access() => MissedRecap::NoAccess,
                 (None, None) => MissedRecap::NotOpened { waited: self.used },
             }
         }
@@ -472,6 +496,44 @@ mod reading {
                     turn => return turn,
                 }
             }
+        }
+
+        #[test]
+        fn a_page_that_keeps_denying_access_ends_the_read_early() {
+            let denied = page(r#"{"page":"teams.cloud.microsoft/v2/","signs":["no access"]}"#);
+            let mut reading = Reading::unattended(START_WAIT);
+            polls(&mut reading, "waiting", 4);
+            assert_eq!(run(&mut reading, "waiting", &denied), Turn::TimeUp);
+            assert!(reading.used() < secs(20), "{:?}", reading.used());
+            assert!(matches!(reading.missed(), MissedRecap::NoAccess));
+            // The hidden window need not show itself for it.
+            reading.wait_until(START_WAIT);
+            assert!(reading.has_no_access());
+        }
+
+        #[test]
+        fn a_page_that_denies_access_for_a_moment_is_read_on() {
+            let denied = page(r#"{"page":"teams.cloud.microsoft/v2/","signs":["no access"]}"#);
+            let mut reading = Reading::unattended(UNATTENDED_WAIT);
+            for _ in 0..5 {
+                for (seen, count) in [(&denied, 4), (&Seen::default(), 1)] {
+                    for _ in 0..count {
+                        assert_eq!(reading.pass(POLL), Turn::Poll);
+                        reading.observe("waiting", seen);
+                    }
+                }
+            }
+            assert_eq!(run(&mut reading, "waiting", &Seen::default()), Turn::TimeUp);
+            assert!(matches!(reading.missed(), MissedRecap::NotOpened { .. }));
+        }
+
+        #[test]
+        fn a_recap_someone_asked_for_waits_although_access_is_denied() {
+            let denied = page(r#"{"page":"teams.cloud.microsoft/v2/","signs":["no access"]}"#);
+            let mut reading = Reading::attended(secs(60));
+            assert_eq!(run(&mut reading, "waiting", &denied), Turn::TimeUp);
+            assert_eq!(reading.used(), secs(60));
+            assert!(matches!(reading.missed(), MissedRecap::NotOpened { .. }));
         }
 
         fn polls(reading: &mut Reading, status: &str, count: usize) {
@@ -1062,7 +1124,7 @@ pub(crate) mod windows {
             let shows_itself = matches!(self.window.is_visible(), Ok(false)) && !self.opened_any;
             let mut reading = Reading::unattended(if shows_itself { SILENT_WAIT } else { wait });
             let mut result = poll(&self.window, url, &mut navigation, &mut reading).await;
-            if shows_itself && matches!(result, Ok(Polled::TimeUp)) {
+            if shows_itself && matches!(result, Ok(Polled::TimeUp)) && !reading.has_no_access() {
                 if reading.opened_after().is_none() {
                     log::info!(
                         "Teams recap: showing the window, no recap opened in {} s while it was hidden",

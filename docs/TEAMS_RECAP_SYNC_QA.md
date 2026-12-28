@@ -70,6 +70,8 @@ Use this checklist on Windows, signed in to Teams in Meetily's recap window (the
 - Sync again: it counts as unchanged, and `Check recap list` counts it as already synced. Delete the meeting and sync: it does not come back, also when Teams writes its recap later.
 - When Teams writes the recap later, the next sync attaches it to the same meeting: one note, transcript kept, recap as the summary. A sync stops looking for it once it has looked a week after the meeting.
 - A meeting with neither recap nor transcript stays not ready. One whose transcript you may not open counts as failed, with both reasons, and later syncs try it again until 30 days after the meeting.
+- A recap Teams says you have no access to, such as one of a meeting another organization held: its read ends about 10 s after the page says so, and it is not read a second time. If the link names a file you can open, its transcript is imported. Otherwise the toast counts it under `you have no access to`, not as failed, and the log has `no access`.
+- Sync again: such a recap is not opened, and `Check recap list` does not count it as pending. Set `Look back to` before its meeting and sync: Teams is asked again.
 - After the sync, a SharePoint scan does not import the recording of a meeting made from its transcript.
 - SharePoint may ask you to sign in, in its own window, after the Teams window has closed.
 
