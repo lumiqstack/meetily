@@ -273,9 +273,46 @@ pub(crate) fn parse_search_results(json: &serde_json::Value) -> Vec<SharePointRe
 
 /// Canonical comparison key for a SharePoint file URL: percent-decoded and
 /// lowercased, so the OneDrive listing (raw spaces) and Search REST (encoded
-/// spaces) forms of the same file collide during dedupe.
+/// spaces) forms of the same file collide during dedupe. A media file's query
+/// says how to open it, not which file it is, so it is dropped.
 pub(crate) fn file_url_key(file_url: &str) -> String {
-    percent_decode_component(file_url).to_lowercase()
+    let file = match file_url.split_once('?') {
+        Some((path, _)) if has_media_extension(path) => path,
+        _ => file_url,
+    };
+    percent_decode_component(file).to_lowercase()
+}
+
+/// Recordings being imported right now, by a key all parts of one share.
+static CLAIMED_RECORDINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps a scan and a recap sync from importing the same recording at once:
+/// each takes the claim before it checks whether the meeting is there, and
+/// holds it until its own meeting is saved.
+pub(crate) struct RecordingClaim(String);
+
+/// `None` while the other one holds the recording.
+pub(crate) fn claim_recording(link: &str) -> Option<RecordingClaim> {
+    let key = MeetingSource::live_key(link);
+    let mut claimed = CLAIMED_RECORDINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if claimed.contains(&key) {
+        return None;
+    }
+    claimed.push(key.clone());
+    Some(RecordingClaim(key))
+}
+
+impl Drop for RecordingClaim {
+    fn drop(&mut self) {
+        let mut claimed = CLAIMED_RECORDINGS.lock().unwrap_or_else(|e| e.into_inner());
+        claimed.retain(|key| *key != self.0);
+    }
+}
+
+/// Whether the ledger lists this file.
+pub(crate) fn is_marked_imported<R: Runtime>(app: &AppHandle<R>, file_url: &str) -> bool {
+    let key = file_url_key(file_url);
+    load_sync_state(app).imported.keys().any(|url| file_url_key(url) == key)
 }
 
 /// The meeting title a file would get when imported (mirrors the frontend's
@@ -488,7 +525,7 @@ fn redirect_summary(url: &url::Url) -> String {
 }
 
 /// Outcome of asking one candidate URL for the file bytes.
-enum FetchOutcome {
+pub(super) enum FetchOutcome {
     /// Headers say this is the file; the body is ready to stream.
     Bytes(reqwest::Response),
     /// This URL form did not work, but another might. Carries a log reason.
@@ -506,7 +543,7 @@ enum FetchOutcome {
 const MAX_DOWNLOAD_HOPS: usize = 3;
 
 /// Ask one candidate URL for the file bytes, following benign redirects.
-async fn fetch_media_bytes(
+pub(super) async fn fetch_media_bytes(
     client: &reqwest::Client,
     candidate: &url::Url,
     cookie_header: &str,
@@ -598,7 +635,9 @@ async fn fetch_media_bytes(
                 ))
             }
             RedirectVerdict::Follow => {
-                send_cookies = next.host_str() == current.host_str();
+                // Never again once the chain has left the first origin, which
+                // includes a step down to http.
+                send_cookies = send_cookies && next.origin() == current.origin();
                 current = next;
             }
         }
@@ -945,7 +984,7 @@ pub(crate) fn build_cookie_header(cookies: &[Cookie<'static>]) -> String {
 /// to login.microsoftonline.com shows up as a diagnosable 3xx instead of a
 /// confusing error deep in the redirect chain (reqwest also strips the Cookie
 /// header on cross-host redirects, which would guarantee failure anyway).
-fn sp_client() -> Result<reqwest::Client> {
+pub(super) fn sp_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Meetily")
@@ -954,7 +993,7 @@ fn sp_client() -> Result<reqwest::Client> {
 }
 
 /// Authenticated JSON GET against SharePoint REST.
-async fn sp_get_json(
+pub(super) async fn sp_get_json(
     client: &reqwest::Client,
     url: &str,
     cookie_header: &str,
@@ -2097,6 +2136,26 @@ mod tests {
             file_url_key("https://h/a.mp4"),
             file_url_key("https://h/b.mp4")
         );
+        assert_eq!(file_url_key("https://h/a.mp4?web=1"), file_url_key("https://h/a.mp4"));
+        // Here the query names the file.
+        assert_ne!(
+            file_url_key("https://h/Forms/DispForm.aspx?ID=1"),
+            file_url_key("https://h/Forms/DispForm.aspx?ID=2")
+        );
+    }
+
+    #[test]
+    fn a_recording_is_claimed_by_one_import_at_a_time() {
+        let file = "https://h/claims/a%20b.mp4";
+        let recap = "https://teams.microsoft.com/l/meetingrecap?fileUrl=https%3A%2F%2Fh%2Fclaims%2Fa%2520b.mp4%3Fweb%3D1";
+        let claim = claim_recording(file).unwrap();
+        assert!(claim_recording(recap).is_none());
+        assert!(claim_recording("https://h/claims/c.mp4").is_some());
+        let part = |n: &str| format!("https://h/claims/Long-20261016_150059-Meeting Recording{n}.mp4");
+        let _first = claim_recording(&part("")).unwrap();
+        assert!(claim_recording(&part(" 2")).is_none());
+        drop(claim);
+        assert!(claim_recording(recap).is_some());
     }
 
     #[test]

@@ -166,7 +166,7 @@ pub(crate) fn listed_instant(listed_start: Option<&str>) -> Option<DateTime<Utc>
 /// When a recap's meeting took place: the start its Recap app row gave, when
 /// the recap came from the list, else its title's or recording's stamp, else
 /// now.
-fn recap_meeting_date(title: &str, recorded_at: Option<&str>, listed_start: Option<&str>) -> DateTime<Utc> {
+pub(crate) fn recap_meeting_date(title: &str, recorded_at: Option<&str>, listed_start: Option<&str>) -> DateTime<Utc> {
     listed_instant(listed_start)
         .unwrap_or_else(|| crate::audio::import::resolve_meeting_date(title, None, recorded_at))
 }
@@ -399,6 +399,45 @@ async fn find_recap_target(
             None => RecapTarget::New { overlapping: Vec::new() },
         }),
     }
+}
+
+/// Where the content of a meeting Teams has no recap for would go: the meeting
+/// Meetily already holds for it, if any, and otherwise whether live recordings
+/// overlap it without being confirmed as the same.
+#[derive(Debug, PartialEq)]
+pub(crate) enum MeetingWithoutRecap {
+    Held(String),
+    New { possible_duplicate: bool },
+}
+
+/// The same rules a recap attaches by, so one that appears later finds the
+/// meeting this names. As with a recap, a live recording is tied to the file,
+/// so that a SharePoint scan does not import it. One with no transcript does
+/// not count as holding the meeting, by the same rule a scan goes by.
+pub(crate) async fn find_meeting_without_recap(
+    pool: &sqlx::SqlitePool,
+    title: &str,
+    source_url: &str,
+    recorded_at: Option<&str>,
+    listed_start: Option<&str>,
+) -> Result<MeetingWithoutRecap, String> {
+    let facts = RecapFacts::from_link(source_url, title, recorded_at, listed_start);
+    Ok(match find_recap_target(pool, source_url, &facts).await? {
+        RecapTarget::Known(meeting) => MeetingWithoutRecap::Held(meeting.id),
+        RecapTarget::Live(meeting) => {
+            let (_, segments) = MeetingsRepository::get_meeting_transcripts_paginated(pool, &meeting.id, 1, 0)
+                .await
+                .map_err(|e| format!("Failed to load the transcript of meeting {}: {e}", meeting.id))?;
+            if segments == 0 {
+                return Ok(MeetingWithoutRecap::New { possible_duplicate: true });
+            }
+            if link_kind(source_url) == LinkKind::RecapOfFile {
+                claim_live_meeting(pool, &meeting, source_url, recorded_at).await?;
+            }
+            MeetingWithoutRecap::Held(meeting.id)
+        }
+        RecapTarget::New { overlapping } => MeetingWithoutRecap::New { possible_duplicate: !overlapping.is_empty() },
+    })
 }
 
 /// Put the recap's key on the live recording it is about to attach to, so the
@@ -1328,6 +1367,49 @@ mod recap_target_tests {
             panic!("expected the imported meeting");
         };
         assert_eq!(meeting.id, "imported");
+    }
+
+    #[tokio::test]
+    async fn a_meeting_made_from_a_transcript_is_the_one_a_late_recap_attaches_to() {
+        let pool = test_pool().await;
+        let link = recap_of_file("19:meeting_abc@thread.v2");
+        let find = || find_meeting_without_recap(&pool, "Standup", &link, None, Some("2020-01-01T09:00:00Z"));
+        assert_eq!(find().await.unwrap(), MeetingWithoutRecap::New { possible_duplicate: false });
+
+        // Stored as the sync stores it: under the file, without the query.
+        insert_meeting(&pool, "from-transcript", "Standup").await;
+        let file = crate::audio::sharepoint_transcript::MeetingFile::from_recap_link(
+            &url::Url::parse(&format!("{link}&driveId=d&driveItemId=i")).unwrap(),
+        )
+        .unwrap();
+        MeetingSource::for_import("teams-transcript", "Standup", Some(file.url.as_str()), None, Some(60.0))
+            .insert(&pool, "from-transcript")
+            .await
+            .unwrap();
+        assert_eq!(find().await.unwrap(), MeetingWithoutRecap::Held("from-transcript".into()));
+        let target = find_recap_target(&pool, &link, &recap_facts(&link)).await.unwrap();
+        assert!(matches!(target, RecapTarget::Known(meeting) if meeting.id == "from-transcript"));
+    }
+
+    #[tokio::test]
+    async fn a_live_meeting_without_a_recap_is_tied_to_its_recording() {
+        let pool = test_pool().await;
+        let thread = "19:meeting_abc@thread.v2";
+        live_meeting(&pool, "live", "Other title", Some("https://teams.microsoft.com/l/meetup-join/19%3Ameeting_abc%40thread.v2/0")).await;
+        let link = recap_of_file(thread);
+        let start = recap_facts(&link).times[0].to_rfc3339();
+        let find = || find_meeting_without_recap(&pool, "Standup", &link, None, Some(&start));
+        // With nothing transcribed it leaves the recording and transcript free.
+        assert_eq!(find().await.unwrap(), MeetingWithoutRecap::New { possible_duplicate: true });
+        assert!(MeetingSource::live_recording_keys(&pool).await.unwrap().is_empty());
+        sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp) VALUES ('t', 'live', 'hi', '00:00')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let found = find().await.unwrap();
+        assert_eq!(found, MeetingWithoutRecap::Held("live".into()));
+        let held = MeetingSource::live_recording_keys(&pool).await.unwrap();
+        assert_eq!(held.get(&MeetingSource::live_key(file_of_recap())).map(String::as_str), Some("live"));
     }
 
     #[tokio::test]

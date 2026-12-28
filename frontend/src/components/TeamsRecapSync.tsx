@@ -36,6 +36,8 @@ interface RecapSyncReport {
   skipped: number;
   kept: number;
   notReady: number;
+  transcripts: number;
+  covered: number;
   failed: { title: string; error: string }[];
   unread: number;
   possibleDuplicates: string[];
@@ -51,7 +53,7 @@ interface SyncProgress {
 /**
  * One line of counts for the finished-sync toast. A recap the sync kept
  * without opening counts as unchanged: a sync read it a day or more after its
- * meeting.
+ * meeting. So does a meeting without a recap that Meetily holds already.
  */
 export function describeSyncReport(report: RecapSyncReport): string {
   if (report.scanned === 0) {
@@ -60,8 +62,9 @@ export function describeSyncReport(report: RecapSyncReport): string {
   const parts = [
     `${report.new} new`,
     `${report.updated} updated`,
-    `${report.skipped + report.kept} unchanged`,
+    `${report.skipped + report.kept + report.covered} unchanged`,
   ];
+  if (report.transcripts > 0) parts.push(`${report.transcripts} from ${report.transcripts === 1 ? 'its transcript' : 'their transcripts'}`);
   if (report.notReady > 0) parts.push(`${report.notReady} not ready yet`);
   if (report.failed.length > 0) parts.push(`${report.failed.length} failed`);
   if (report.unread > 0) parts.push(`${report.unread} not read`);
@@ -211,7 +214,9 @@ export function TeamsRecapSync({ vaultConfigured }: { vaultConfigured: boolean }
     <div className="bg-white rounded-xl border border-gray-200 shadow-sm p-4 flex flex-col gap-2">
       <div className="text-xs text-gray-600">
         Reads Meeting Recaps in Teams and saves every Copilot recap to Meetily and the
-        vault, attaching each to the meeting that already holds its recording. Last sync: {lastSync}
+        vault, attaching each to the meeting that already holds its recording. A meeting
+        still without a recap after a day is imported from its transcript, and Meetily
+        summarizes it. Last sync: {lastSync}
         {state && state.knownRecaps > 0 ? ` · ${state.knownRecaps} recaps known` : ''}.
       </div>
       <label className="flex flex-wrap items-center gap-2 text-sm text-gray-900">
