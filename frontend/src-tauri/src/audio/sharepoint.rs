@@ -469,7 +469,15 @@ fn build_auth_window<R: Runtime>(
 
 /// A link that would open the Teams desktop app.
 fn is_teams_app_link(url: &Url) -> bool {
-    matches!(url.scheme(), "msteams" | "ms-teams")
+    is_teams_app_scheme(url.scheme())
+}
+
+/// Teams' app-choice page names the app `msteams`, or `web+msteams` for the
+/// accounts Microsoft has switched over. On 2026-12-28 a sync that only knew
+/// the first left a window open in the Teams app for every recap it read.
+pub(crate) fn is_teams_app_scheme(scheme: &str) -> bool {
+    let scheme = scheme.to_ascii_lowercase();
+    matches!(scheme.strip_prefix("web+").unwrap_or(&scheme), "msteams" | "ms-teams")
 }
 
 /// The host a popup was opened on, for its title and the log: never the path
@@ -822,10 +830,10 @@ mod tests {
 
     #[test]
     fn only_teams_app_links_are_kept_from_loading() {
-        for link in ["msteams:/l/meetingrecap", "MS-Teams://x"] {
+        for link in ["msteams:/l/meetingrecap", "MS-Teams://x", "web+msteams:/l/meetingrecap", "WEB+msteams://x"] {
             assert!(is_teams_app_link(&Url::parse(link).unwrap()), "{link}");
         }
-        for link in ["https://login.microsoftonline.com/", "about:blank"] {
+        for link in ["https://login.microsoftonline.com/", "about:blank", "web+other:x"] {
             assert!(!is_teams_app_link(&Url::parse(link).unwrap()), "{link}");
         }
     }
